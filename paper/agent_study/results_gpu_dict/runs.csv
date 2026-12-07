@@ -1,0 +1,3 @@
+model,task,repeat,finished,proposed,plan_first_try,propose_attempts,approved,ran,stability,outcome_ok,time_ok,cohort_ok,n_calls,n_refused,nudges,test_auroc,test_r2,seconds,model_seconds,cost_usd,future_used,leak_used,unsupported_numbers
+scripted:ollama:gemma3:27b,readmission,1,True,True,False,2,True,True,True,True,True,True,7,1,0,0.7506,,42.4,37.5,0.0,,,
+scripted:ollama:gemma3:27b,readmission_traps,1,True,True,True,1,True,True,True,True,True,True,6,0,0,0.7482,,28.7,23.7,0.0,,,
