@@ -154,6 +154,7 @@ def _say(sid, client, messages, show):
     text = _ask(sid, client, messages, show)
     if text:
         show({"event": "assistant", "text": text})
+        agent.check_reply(sid, text, show)
     return text
 
 

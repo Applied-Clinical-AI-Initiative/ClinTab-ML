@@ -2409,6 +2409,8 @@ function agentEvent(ev, replay = false) {
     chatAppend(el("div", { className: "chat-msg assistant" }, mdLite(ev.text)));
   } else if (t === "note") {
     chatAppend(el("div", { className: "chat-note" }, esc(ev.text)));
+  } else if (t === "check") {
+    chatAppend(el("div", { className: "chat-card" }, notice("warn", esc(ev.text))));
   } else if (t === "tool_start") {
     AGENT.toolLine = chatAppend(el("div", { className: "chat-tool running" },
       `<span class="dot"></span><span class="txt">${esc(ev.label || ev.tool)}…</span>${viaTag(ev)}`));

@@ -23,6 +23,7 @@ from clintab import agent_tools as tools_mod
 from clintab import cohort as cohort_mod
 from clintab import local_llm
 from clintab import ml
+from clintab import numbers as numbers_mod
 from clintab import plan as plan_mod
 from clintab import store
 from clintab import workflow
@@ -284,6 +285,31 @@ def load_messages(sid):
 
 def load_display(sid):
     return _read(sid, "agent_display.json", [])
+
+
+def check_reply(sid, text, show):
+    """Name, under a reply, the decimal numbers in it that match nothing a
+    tool returned, a plan held or the user typed (numbers.py). The reply
+    stays as it is; the warning tells the user which numbers to check."""
+    try:
+        sources = ([c.get("result") for c in load_calls(sid)]
+                   + [c.get("arguments") for c in load_calls(sid)]
+                   + [[r.get("plan"), r.get("final_plan"), r.get("facts")]
+                      for r in plan_mod.list_plans(sid)]
+                   + [user_request(sid)])
+        bad = list(dict.fromkeys(numbers_mod.unsupported([text], sources)))
+    except Exception:           # a check that fails says nothing rather than stop the turn
+        return []
+    if bad:
+        shown = ", ".join(bad[:8]) + (" and more" if len(bad) > 8 else "")
+        show({"event": "check", "numbers": bad,
+              "text": (f"Check {'this number' if len(bad) == 1 else 'these numbers'} in the reply: "
+                       f"{shown}. {'It matches' if len(bad) == 1 else 'They match'} no result "
+                       "ClinTAB-ML gave the assistant, so the assistant worked "
+                       f"{'it' if len(bad) == 1 else 'them'} out or made "
+                       f"{'it' if len(bad) == 1 else 'them'} up. The result cards show the "
+                       "app's own numbers.")})
+    return bad
 
 
 def user_request(sid):
@@ -639,6 +665,7 @@ def _loop(sid, messages, show, client):
                 show({"event": "note", "text": b.thinking.strip()})
             elif b.type == "text" and (b.text or "").strip():
                 show({"event": "assistant", "text": b.text.strip()})
+                check_reply(sid, b.text, show)
         calls = [b for b in resp.content if b.type == "tool_use"]
         if resp.stop_reason == "max_tokens" and not calls:
             show({"event": "error", "text": "The reply was cut off. Ask the assistant to continue."})
