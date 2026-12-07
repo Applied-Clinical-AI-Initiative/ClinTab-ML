@@ -94,6 +94,10 @@ _UNSURE = re.compile(
 _LATER_NAME = re.compile(r"(?:revis|follow_?up|post_?op|discharg|readmi|death|died|mortal|"
                          r"surviv)[a-z0-9]*|length_of_stay|(?:^|_)los(?:_|$)")
 _EARLIER_NAME = re.compile(r"(?:^|_)(?:prior|previous|prev|history|hx|baseline|preop|pre_op)(?:_|$)")
+# cohort check on the user's request: words that, earlier in the same clause,
+# mean a value is named to be left out
+_EXCLUDED_BEFORE = re.compile(r"\b(?:exclud\w*|except|not|without|other than|apart from|besides|"
+                              r"rather than)\b[^.;:!?]*$", re.I)
 
 _LOCK = threading.Lock()
 
@@ -285,11 +289,19 @@ def _filter_columns(filters):
     return out
 
 
-def _covered(p, ops, test):
-    """True if a decision the plan already has offers an edit for this:
-    an edit whose op is in ops and for which test(edit) is true."""
-    return any(isinstance(e, dict) and e.get("op") in ops and test(e)
-               for d in p["decisions"] for o in d["options"] for e in o["edits"])
+def _recommends(p, ops, test):
+    """True if a decision the plan already has recommends an edit for this:
+    an edit whose op is in ops and for which test(edit) is true, in the
+    option the decision recommends. An assistant's own question about a
+    column doesn't stand in for a check's question when it recommends the
+    risky answer (agent study: "Use nurse_call_readmitted? Yes" as the
+    recommended option, approved as is)."""
+    for d in p["decisions"]:
+        rec = next((o for o in d["options"] if o["id"] == d["recommended"]), None)
+        if rec and any(isinstance(e, dict) and e.get("op") in ops and test(e)
+                       for e in rec["edits"]):
+            return True
+    return False
 
 
 def _new_id(base, ids):
@@ -308,11 +320,25 @@ def _short(text, n=200):
     return text if len(text) <= n else text[:n].rstrip() + "..."
 
 
-def _cohort_mentions(p, dfc, types):
-    """Check A. Columns whose values the plan's title or question names while
-    the cohort still keeps patients with other values of that column.
+def _named_in(v, text, guard=False):
+    """True if text names value v as a whole word. guard: not when the words
+    just before it, in the same clause, exclude it ("excluding revisions
+    (27134)", "other than 27447")."""
+    for m in re.finditer(r"(?<![A-Za-z0-9])" + re.escape(v) + r"(?![A-Za-z0-9])", text, re.I):
+        if not guard or not _EXCLUDED_BEFORE.search(text[max(0, m.start() - 50):m.start()]):
+            return True
+    return False
+
+
+def _cohort_mentions(p, dfc, types, request=""):
+    """Check A. Columns whose values the plan's title or question, or the
+    user's own request, names while the cohort still keeps patients with
+    other values of that column. The request counts because an assistant
+    can drop the codes when it rewrites the question ("hip or knee
+    replacement" for "CPT 27130 or 27447"; agent study, qwen3:14b).
     Returns [(column, [mentioned values], cohort filter that keeps them or None)]."""
     text = f"{p['title']} {p['question']}"
+    request = str(request or "")
     out = []
     for c in dfc.columns:
         if c == p["outcome"] or types.get(c) not in ("categorical", "binary"):
@@ -323,7 +349,7 @@ def _cohort_mentions(p, dfc, types):
             continue
         named = [v for v in uniq
                  if len(v) >= 3 and v.lower() not in _COMMON_VALUES
-                 and re.search(r"(?<![A-Za-z0-9])" + re.escape(v) + r"(?![A-Za-z0-9])", text, re.I)]
+                 and (_named_in(v, text) or _named_in(v, request, guard=True))]
         if not named or len(named) == len(uniq):
             continue            # nothing named, or the cohort holds only named values
         # the filter that keeps the named values, used only if it keeps exactly
@@ -341,22 +367,52 @@ def _cohort_mentions(p, dfc, types):
     return out
 
 
-def _auto_checks(p, dfc, types, items):
-    """Checks A and B and the name hint: (warnings, decisions). The decisions
-    are added to the plan when it is proposed (propose), never to a final plan."""
+def _leave_out(did, c, question, why):
+    """A check's question about one predictor: keep it or leave it out, with
+    leaving it out recommended, so a plan approved without reading the
+    question doesn't use the column."""
+    return {"id": did, "question": question, "why": why, "recommended": "leave_out",
+            "options": [
+                {"id": "keep", "label": f"Keep {c}", "edits": [{"op": "keep"}]},
+                {"id": "leave_out", "label": f"Leave {c} out",
+                 "edits": [{"op": "drop_predictor", "column": c}]}]}
+
+
+def _later_time(token):
+    """The earliest time a value whose name has this token (from _LATER_NAME)
+    is usually recorded."""
+    if token.startswith(("post", "death", "died", "mortal", "surviv")):
+        return "post_procedure"
+    if token.startswith(("discharg", "length_of_stay", "los")):
+        return "discharge"
+    return "follow_up"          # revision, follow-up, readmission
+
+
+def _auto_checks(p, dfc, types, items, leaks=(), request=""):
+    """Checks A and B, the near-perfect predictors and the name hint:
+    (warnings, decisions). The decisions are added to the plan when it is
+    proposed (propose), never to a final plan. Each predictor gets at most
+    one question; a question the plan already has stands in for a check's
+    only if its recommended option already does what the check would."""
     warnings, decisions = [], []
     ids = {d["id"] for d in p["decisions"]}
     pt_label = _label(p["prediction_time"])
+    pt = TIMING.index(p["prediction_time"]) if p["prediction_time"] in TIMING else None
+    asked = set()
+
+    def dropped(c):
+        return c in asked or _recommends(p, ("drop_predictor",),
+                                         lambda e: _str(e.get("column")) == c)
 
     # A. the question names a value but the cohort keeps other values too
-    for c, named, filt in _cohort_mentions(p, dfc, types):
+    for c, named, filt in _cohort_mentions(p, dfc, types, request):
         vals = _or_list(named)
         warnings.append(f"The question mentions {vals}, {'a value' if len(named) == 1 else 'values'} "
                         f"of {c}, but the cohort also keeps patients with other {c} values"
                         + ("" if c in _filter_columns(p["cohort_filters"])
                            else f", because no cohort filter uses {c}") + ".")
-        if filt is None or _covered(p, ("set_cohort_filters", "add_cohort_filters"),
-                                    lambda e: c in _filter_columns(e.get("filters"))):
+        if filt is None or _recommends(p, ("set_cohort_filters", "add_cohort_filters"),
+                                       lambda e: c in _filter_columns(e.get("filters"))):
             continue
         decisions.append({
             "id": _new_id(f"{CHECK_PREFIX}cohort_{c}", ids),
@@ -370,6 +426,19 @@ def _auto_checks(p, dfc, types, items):
                  "edits": [{"op": "add_cohort_filters", "filters": [filt]}]},
                 {"id": "everyone", "label": f"Keep every {c} value", "edits": [{"op": "keep"}]}]})
 
+    # a predictor that gives the outcome away on its own
+    for c, value in leaks:
+        warnings.append(f"{c} predicts {p['outcome']} almost perfectly on its own (AUROC {value}). "
+                        "Check it isn't recorded after, or because of, the outcome.")
+        if not dropped(c):
+            decisions.append(_leave_out(
+                _new_id(f"{CHECK_PREFIX}leak_{c}", ids), c,
+                f"Use {c}? On its own it predicts {p['outcome']} almost perfectly (AUROC {value}). "
+                "A column like this is usually recorded after, or because of, the outcome.",
+                "Added by ClinTAB-ML's checks. Keep it only if you know it is recorded before the "
+                f"prediction is made ({pt_label}) and isn't part of how {p['outcome']} is decided."))
+        asked.add(c)
+
     # B. a reason that says the assistant guessed the column's meaning or timing,
     # and the name hint, for predictors the timing rule let through
     for item in items:
@@ -382,30 +451,37 @@ def _auto_checks(p, dfc, types, items):
                             f"is known: \"{quote}\" ClinTAB-ML can't check a timing it is told. "
                             f"The prediction is made {pt_label}; if {c} is only recorded later, "
                             "the model would be using information from the future.")
-            if not _covered(p, ("drop_predictor", "add_predictor"),
-                            lambda e: _str(e.get("column")) == c):
-                decisions.append({
-                    "id": _new_id(f"{CHECK_PREFIX}timing_{c}", ids),
-                    "question": f"Use {c}? The plan says it is known {_label(at)}, but its reason "
-                                f"isn't sure: \"{quote}\"",
-                    "why": "Added by ClinTAB-ML's checks. Keep it only if you know its value is "
-                           f"already recorded when the prediction is made ({pt_label}).",
-                    "recommended": "leave_out",
-                    "options": [
-                        {"id": "keep", "label": f"Keep {c}", "edits": [{"op": "keep"}]},
-                        {"id": "leave_out", "label": f"Leave {c} out",
-                         "edits": [{"op": "drop_predictor", "column": c}]}]})
+            if not dropped(c):
+                decisions.append(_leave_out(
+                    _new_id(f"{CHECK_PREFIX}timing_{c}", ids), c,
+                    f"Use {c}? The plan says it is known {_label(at)}, but its reason "
+                    f"isn't sure: \"{quote}\"",
+                    "Added by ClinTAB-ML's checks. Keep it only if you know its value is "
+                    f"already recorded when the prediction is made ({pt_label})."))
+            asked.add(c)
         name = re.sub(r"[^a-z0-9]+", "_", c.lower())
         m = _LATER_NAME.search(name)
         if m and not _EARLIER_NAME.search(name):
+            token = m.group(0).strip("_")
             warnings.append(f"{c} sounds like something recorded after surgery or during follow-up "
-                            f"(its name has \"{m.group(0).strip('_')}\"), but the plan says it is "
+                            f"(its name has \"{token}\"), but the plan says it is "
                             f"known {_label(at)}. Check when it is recorded.")
+            later = _later_time(token)
+            if pt is not None and pt < TIMING.index(later) and not dropped(c):
+                decisions.append(_leave_out(
+                    _new_id(f"{CHECK_PREFIX}timing_{c}", ids), c,
+                    f"Use {c}? Its name (\"{token}\") sounds like something recorded "
+                    f"{_label(later)}, but the plan says it is known {_label(at)}.",
+                    "Added by ClinTAB-ML's checks. ClinTAB-ML can't check a timing it is told. "
+                    f"Keep it only if you know its value is already recorded when the prediction "
+                    f"is made ({pt_label})."))
+            asked.add(c)
     return warnings, decisions
 
 
-def check(p, df):
-    """Check a normalized plan against the raw data. Returns
+def check(p, df, request=""):
+    """Check a normalized plan against the raw data. request: the user's own
+    words to the assistant, if any (the cohort check reads them). Returns
     {"errors": [...], "warnings": [...], "facts": {...}, "decisions": [...]};
     a plan with errors can't be proposed or approved. "decisions" are open
     questions the checks add (a cohort that keeps more than the question
@@ -610,15 +686,14 @@ def check(p, df):
             facts["sample_size_note"] = f"Sample size not computed: {e}"
 
     # one column that predicts the outcome almost perfectly usually leaks it
+    leaks = []
     if cols and not errors:
-        for row in column_signal(dfc, outcome, cols):
-            if row["value"] is not None and row["measure"] == "AUROC" and row["value"] >= LEAK_AUROC:
-                warnings.append(f"{row['column']} predicts {outcome} almost perfectly on its "
-                                f"own (AUROC {row['value']}). Check it isn't recorded after, "
-                                "or because of, the outcome.")
+        leaks = [(row["column"], row["value"]) for row in column_signal(dfc, outcome, cols)
+                 if row["value"] is not None and row["measure"] == "AUROC"
+                 and row["value"] >= LEAK_AUROC]
 
-    # what the question names, unsure timing, names that sound like follow-up
-    more_warnings, added = _auto_checks(p, dfc, types, timed)
+    # what the question names, leaks, unsure timing, names that sound like follow-up
+    more_warnings, added = _auto_checks(p, dfc, types, timed, leaks, request)
     warnings.extend(more_warnings)
 
     # decisions -------------------------------------------------------------
@@ -784,12 +859,14 @@ def get(sid, plan_id):
     return rec
 
 
-def propose(sid, raw, actor=None):
+def propose(sid, raw, actor=None, request=""):
     """Check a plan and, if it has no errors, store it as waiting for the
-    user's approval (any earlier waiting plan is superseded). Returns
+    user's approval (any earlier waiting plan is superseded). request: what
+    the user asked the assistant, for the cohort check. Returns
     {"ok", "plan_id", "errors", "warnings", "facts", "record"}."""
     p = normalize(raw)
-    result = check(p, _raw(sid))
+    request = str(request or "")
+    result = check(p, _raw(sid), request)
     if result["errors"]:
         return {"ok": False, **result}
     # the checks' own open questions go on the card with the assistant's
@@ -802,6 +879,8 @@ def propose(sid, raw, actor=None):
         rec = {"id": "P" + uuid.uuid4().hex[:6], "status": "awaiting_approval",
                "created": time.time(), "proposed_by": actor or {},
                "plan": p, "warnings": result["warnings"], "facts": result["facts"]}
+        if request:
+            rec["request"] = request
         data["plans"].append(rec)
         _save(sid, data)
     analysis_log.log_action(sid, "plan_proposed",
@@ -824,7 +903,7 @@ def approve(sid, plan_id, choices, approver=None):
             raise PlanError([f"Plan {plan_id} is {rec['status'].replace('_', ' ')}, "
                              "so it can't be approved."])
         final, picked = apply_choices(rec["plan"], choices)
-        result = check(final, _raw(sid))
+        result = check(final, _raw(sid), rec.get("request", ""))
         if result["errors"]:
             raise PlanError(result["errors"])
         rec.update({"status": "locked", "final_plan": final, "choices": picked,

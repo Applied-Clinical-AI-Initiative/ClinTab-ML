@@ -166,3 +166,46 @@ def test_study_checks_the_plan_against_the_true_timing():
     assert set(c["future_used"]) == {"nurse_call_readmitted", "postop_hemoglobin"}
     c2 = study._plan_checks("readmission_traps", {**plan, "cohort_filters": []}, df)
     assert c2["cohort_ok"] is False
+
+
+def test_a_tool_call_ollama_cannot_read_is_asked_for_again(monkeypatch):
+    # gpt-oss:120b lost 2 of 9 study runs to "error parsing tool call"
+    seen = []
+
+    def fake(path, body=None, timeout=None):
+        seen.append([m["content"] for m in body["messages"]])
+        if len(seen) < 3:
+            raise local_llm.LocalModelError("error parsing tool call: raw='{\"a\":'")
+        return {"message": {"role": "assistant", "content": "ok"}, "done_reason": "stop",
+                "prompt_eval_count": 1, "eval_count": 1}
+
+    monkeypatch.setattr(local_llm, "_request", fake)
+    msgs = [{"role": "user", "content": "hi"}]
+    resp = local_llm.OllamaClient().create("ollama:gpt-oss:120b", "sys", [], msgs, 100)
+    assert [b.text for b in resp.content] == ["ok"] and len(seen) == 3
+    assert seen[0].count(local_llm.BAD_CALL_NOTE) == 0
+    assert seen[-1].count(local_llm.BAD_CALL_NOTE) == 1
+    assert msgs == [{"role": "user", "content": "hi"}]      # the history isn't changed
+
+    # it gives up after the retries; other errors aren't retried
+    seen.clear()
+    monkeypatch.setattr(local_llm, "_request", lambda *a, **k: seen.append(1) or (_ for _ in ()).throw(
+        local_llm.LocalModelError("error parsing tool call: raw='{'")))
+    with pytest.raises(local_llm.LocalModelError, match="error parsing tool call"):
+        local_llm.OllamaClient().create("ollama:gpt-oss:120b", "sys", [], msgs, 100)
+    assert len(seen) == local_llm.BAD_CALL_RETRIES + 1
+    seen.clear()
+    monkeypatch.setattr(local_llm, "_request", lambda *a, **k: seen.append(1) or (_ for _ in ()).throw(
+        local_llm.LocalModelError("model 'x' not found")))
+    with pytest.raises(local_llm.LocalModelError, match="ollama pull"):
+        local_llm.OllamaClient().create("ollama:x", "sys", [], msgs, 100)
+    assert len(seen) == 1
+
+
+def test_study_reads_a_dash_before_a_number_as_minus():
+    # gpt-oss writes "–0.033" for -0.033; "0.48–0.68" is a range
+    unsupported_numbers = _study().unsupported_numbers
+    src = [{"a": -0.033, "b": 0.48, "c": 0.68}]
+    assert unsupported_numbers(["slope –0.033 (CI 0.48–0.68)"], src) == []
+    assert unsupported_numbers(["slope 0.033"], src) == ["0.033"]
+    assert unsupported_numbers(["−0.48"], src) == ["-0.48"]

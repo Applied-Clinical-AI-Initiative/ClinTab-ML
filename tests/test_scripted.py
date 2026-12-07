@@ -179,6 +179,15 @@ def test_plan_schema_caps_lists_and_text_so_a_looping_model_has_to_stop():
     assert "maxItems" not in agent.PLAN_SCHEMA["properties"]["predictors"]      # the tool's own is untouched
 
 
+def test_plan_schema_limits_scoring_to_the_metrics_the_app_knows():
+    s = scripted.plan_schema(["age", "readmission_30d"])
+    scoring = s["properties"]["scoring"]
+    assert "roc" in scoring["enum"] and "r2" in scoring["enum"]
+    assert "auroc" not in scoring["enum"]
+    assert "maxLength" not in scoring                                          # enums need no cap
+    assert "enum" not in agent.PLAN_SCHEMA["properties"]["scoring"]           # the tool's own is untouched
+
+
 def test_ollama_request_without_tools_and_with_a_format(monkeypatch):
     sent = []
 

@@ -573,3 +573,24 @@ def test_mcp_refusals_reach_the_outside_assistant(home):
     assert run.is_error and "approved on screen" in run.content[0].text
     assert bad.is_error and "'nope' is not a column" in bad.content[0].text
     assert nodata.is_error and "No dataset is loaded" in nodata.content[0].text
+
+
+def test_propose_plan_reads_the_users_request_for_the_cohort_check(home):
+    # the assistant's question drops the codes the user named (agent study, qwen3:14b)
+    sid = _session()
+    agent.append_display(sid, {"event": "user", "text": "Readmission after total hip "
+                               "(CPT 27130) or total knee (CPT 27447) replacement."})
+    agent.append_display(sid, {"event": "user", "text": "Approved plan P1. Run it.",
+                               "approval": "P1"})
+    assert agent.user_request(sid) == ("Readmission after total hip (CPT 27130) or total "
+                                       "knee (CPT 27447) replacement.")
+    raw = {"title": "Readmission", "question": "Readmission after hip or knee replacement",
+           "outcome": "readmission_30d", "prediction_time": "pre_procedure",
+           "models": ["LogisticRegression"],
+           "predictors": [{"column": "age", "available_at": "baseline"}]}
+    out = agent._dispatch(sid, "propose_plan", raw, None)
+    rec = out["for_user"]["plan"]
+    assert [d["id"] for d in rec["plan"]["decisions"]] == ["check_cohort_cpt_code"]
+    # after "Start over" the old request no longer counts
+    agent.reset(sid)
+    assert agent.user_request(sid) == ""

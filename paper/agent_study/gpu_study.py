@@ -29,7 +29,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 from clintab import local_llm              # noqa: E402
-from run_study import TASKS                 # noqa: E402
+from run_study import ALL_TASKS, TASKS      # noqa: E402
 
 RUN_STUDY = os.path.join(HERE, "run_study.py")
 DEFAULT_OUT = os.path.join(HERE, "results_gpu")
@@ -53,6 +53,15 @@ MODELS = [
      "download_gb": 20, "vram_gb": 25, "modes": ["tools", "scripted"],
      "about": "A general model about MedGemma's size. Its scripted runs are the "
               "fair comparison for MedGemma; its tool runs show what the mode costs."},
+    {"key": "gemma3-27b", "tag": "gemma3:27b", "size": "medium",
+     "download_gb": 17, "vram_gb": 22, "modes": ["scripted"],
+     "about": "The general model MedGemma 27B was trained from. Next to MedGemma it "
+              "shows what the medical training changes. No tool calls in Ollama."},
+    {"key": "gpt-oss-20b", "tag": "gpt-oss:20b", "size": "small",
+     "download_gb": 14, "vram_gb": 16, "modes": ["tools", "scripted"],
+     "about": "The small gpt-oss. It fits on one 32 GB card, so its runs show whether "
+              "gpt-oss:120b's tool-call errors come from the model or from running "
+              "partly on the CPU."},
     {"key": "gpt-oss-120b", "tag": "gpt-oss:120b", "size": "large",
      "download_gb": 65, "vram_gb": 70, "modes": ["tools"],
      "about": "OpenAI's largest open model, built for tool use and reasoning. "
@@ -156,7 +165,7 @@ def main():
     ap.add_argument("--pull", action="store_true", help="download the missing models and stop")
     ap.add_argument("--only", nargs="+", metavar="MODEL",
                     help="run some of the models: " + ", ".join(m["key"] for m in MODELS))
-    ap.add_argument("--tasks", nargs="+", default=list(TASKS), choices=list(TASKS))
+    ap.add_argument("--tasks", nargs="+", default=list(TASKS), choices=list(ALL_TASKS))
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--summarize", action="store_true", help="only rebuild the tables")

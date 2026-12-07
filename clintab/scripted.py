@@ -98,6 +98,11 @@ def plan_schema(columns):
         for k, v in node.items():
             walk(v, k if k not in ("properties", "items") else key)
 
+    # the tuning metric is a closed list too: without it MedGemma 27B wrote
+    # "auroc" for "roc" three times running and never got a plan through.
+    # The plan check still matches the metric to the outcome's type.
+    schema["properties"]["scoring"]["enum"] = [s for kind in plan_mod.SCORING.values()
+                                               for s in kind]
     walk(schema)
     return schema
 

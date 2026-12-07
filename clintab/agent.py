@@ -284,6 +284,14 @@ def load_display(sid):
     return _read(sid, "agent_display.json", [])
 
 
+def user_request(sid):
+    """What the user has typed to the assistant since the last start over,
+    for the plan checks (approval messages left out). Read from the saved
+    view, which both the loop and the scripted mode write."""
+    return "\n".join(str(ev.get("text") or "") for ev in load_display(sid)
+                     if ev.get("event") == "user" and not ev.get("approval"))
+
+
 # events the page shows but the reload view leaves out: live ticks (the
 # finished card replaces them) and the end-of-turn marker
 UNSAVED_EVENTS = ("tool_progress", "tool_live", "done")
@@ -439,7 +447,7 @@ def _dispatch(sid, name, args, progress):
     if name == "screen_columns":
         return tools_mod.screen_columns(sid, need("outcome"), args.get("cohort_filters"))
     if name == "propose_plan":
-        return tools_mod.propose_plan(sid, args, actor=actor)
+        return tools_mod.propose_plan(sid, args, actor=actor, request=user_request(sid))
     if name == "run_plan":
         return tools_mod.run_plan(sid, need("plan_id"), progress=progress, actor=actor)
     if name == "check_stability":

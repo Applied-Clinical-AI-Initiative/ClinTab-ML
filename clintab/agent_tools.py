@@ -171,11 +171,12 @@ def screen_columns(sid, outcome, cohort_filters=None):
 # ===========================================================================
 # planning
 # ===========================================================================
-def propose_plan(sid, plan, actor=None):
-    """Check a plan; if it passes, put it on the user's screen for approval."""
+def propose_plan(sid, plan, actor=None, request=""):
+    """Check a plan; if it passes, put it on the user's screen for approval.
+    request: the user's own messages, for the cohort check."""
     _session_check(sid)
     try:
-        res = plan_mod.propose(sid, plan, actor=actor)
+        res = plan_mod.propose(sid, plan, actor=actor, request=request)
     except plan_mod.PlanError as e:
         raise ToolError(str(e))
     if not res["ok"]:

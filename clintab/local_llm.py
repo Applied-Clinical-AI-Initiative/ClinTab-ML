@@ -32,6 +32,13 @@ CTX = int(os.environ.get("CLINTAB_LOCAL_CTX", "16384"))
 THINK = os.environ.get("CLINTAB_LOCAL_THINK", "on").strip().lower() not in ("0", "off", "false", "no")
 PREFIX = "ollama:"
 TIMEOUT = 900                   # seconds for one reply; a local model can be slow
+# Ollama's error when a model writes a tool call it can't parse, and the note
+# sent with the next try
+BAD_CALL = "error parsing tool call"
+BAD_CALL_RETRIES = 2
+BAD_CALL_NOTE = ("Your last tool call could not be read: its arguments were not valid JSON. "
+                 "Make the call again, with arguments that are valid JSON and follow the "
+                 "tool's schema.")
 # marks thinking written by a local model, which has no Claude signature, so
 # it can be left out if the conversation later goes to Claude
 LOCAL_SIGNATURE = "local"
@@ -217,7 +224,12 @@ class OllamaClient:
     def create(self, model, system, tools, messages, max_tokens, format=None):
         """One chat reply. tools may be empty (no tools field is sent, for
         models without tool support). format: a JSON schema the reply must
-        follow (Ollama structured outputs), or None for free text."""
+        follow (Ollama structured outputs), or None for free text.
+
+        A tool call Ollama can't read (not valid JSON; gpt-oss:120b lost 2 of
+        9 study runs to this) is asked for again, up to BAD_CALL_RETRIES
+        times, with a note saying why. The note is only in the request, not
+        in the saved conversation."""
         name = model_name(model)
         body = {"model": name, "messages": to_ollama(system, messages),
                 "stream": False, "options": {"num_ctx": CTX, "num_predict": max_tokens}}
@@ -227,8 +239,18 @@ class OllamaClient:
             body["format"] = format
         if THINK and name not in self._no_think:
             body["think"] = True
+        for attempt in range(BAD_CALL_RETRIES + 1):
+            try:
+                return from_ollama(self._chat(body, name))
+            except LocalModelError as e:
+                if attempt == BAD_CALL_RETRIES or BAD_CALL not in str(e).lower():
+                    raise
+                if attempt == 0:
+                    body["messages"] = body["messages"] + [{"role": "user", "content": BAD_CALL_NOTE}]
+
+    def _chat(self, body, name):
         try:
-            out = _request("/api/chat", body)
+            return _request("/api/chat", body)
         except LocalModelError as e:
             if "think" not in body or "think" not in str(e).lower():
                 raise _plain(e, name) from e
@@ -236,10 +258,9 @@ class OllamaClient:
             self._no_think.add(name)
             body.pop("think")
             try:
-                out = _request("/api/chat", body)
+                return _request("/api/chat", body)
             except LocalModelError as e2:
                 raise _plain(e2, name) from e2
-        return from_ollama(out)
 
 
 def _plain(e, name):

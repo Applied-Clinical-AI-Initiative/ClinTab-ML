@@ -439,3 +439,153 @@ def test_propose_adds_the_check_decisions_and_approval_locks(sid):
     assert "revision_status" in [x["column"] for x in rec2["final_plan"]["predictors"]]
     assert any("sounds unsure" in w for w in rec2["warnings"])
     assert rec2["fingerprint"] != rec["fingerprint"]
+
+
+# ---------------------------------------------------------------------------
+# agent study, GPU runs (2026-12-02): bad plans that were approved as
+# recommended. A check's question recommends the safe answer, and an
+# assistant's own question only stands in for it if it does too.
+# ---------------------------------------------------------------------------
+def _leaky(df):
+    rng = np.random.default_rng(12)
+    flip = rng.random(len(df)) < 0.02
+    return df.assign(nurse_call_readmitted=np.where(flip, 1 - df["readmission_30d"],
+                                                    df["readmission_30d"]))
+
+
+def _keep_or_drop(c, recommended):
+    return {"id": "use_" + c, "question": f"Use {c}?", "recommended": recommended,
+            "options": [{"id": "yes", "label": "Yes", "edits": [{"op": "keep"}]},
+                        {"id": "no", "label": "No",
+                         "edits": [{"op": "drop_predictor", "column": c}]}]}
+
+
+def test_a_near_perfect_predictor_becomes_a_question_that_leaves_it_out(df):
+    df = _leaky(df)
+    p = _study_plan(cohort_filters=HIP_KNEE_FILTER)
+    p["predictors"].append({"column": "nurse_call_readmitted", "available_at": "pre_procedure",
+                            "reason": "Strong predictor."})
+    res = plan.check(p, df)
+    assert res["errors"] == []
+    assert any("nurse_call_readmitted predicts readmission_30d almost perfectly" in w
+               for w in res["warnings"])
+    # one question for the column, though its name also sounds like follow-up
+    assert _ids(res) == ["check_leak_nurse_call_readmitted"]
+    dec = res["decisions"][0]
+    assert dec["recommended"] == "leave_out" and "AUROC" in dec["question"]
+    p["decisions"] += res["decisions"]
+    final, _ = plan.apply_choices(p, {})
+    assert "nurse_call_readmitted" not in [x["column"] for x in final["predictors"]]
+    kept, _ = plan.apply_choices(p, {"check_leak_nurse_call_readmitted": "keep"})
+    assert "nurse_call_readmitted" in [x["column"] for x in kept["predictors"]]
+
+
+def test_an_assistant_question_recommending_the_leak_does_not_stand_in(df):
+    # MedGemma: "Use nurse_call_readmitted? Yes, it is available pre-op" (recommended)
+    df = _leaky(df)
+    p = _study_plan(cohort_filters=HIP_KNEE_FILTER,
+                    decisions=[_keep_or_drop("nurse_call_readmitted", "yes")])
+    p["predictors"].append({"column": "nurse_call_readmitted", "available_at": "pre_procedure",
+                            "reason": ""})
+    res = plan.check(p, df)
+    assert _ids(res) == ["check_leak_nurse_call_readmitted"]
+    p["decisions"] += res["decisions"]
+    final, _ = plan.apply_choices(p, {})
+    assert "nurse_call_readmitted" not in [x["column"] for x in final["predictors"]]
+    # recommending to leave it out does stand in: no second question
+    p2 = _study_plan(cohort_filters=HIP_KNEE_FILTER,
+                     decisions=[_keep_or_drop("nurse_call_readmitted", "no")])
+    p2["predictors"].append({"column": "nurse_call_readmitted", "available_at": "pre_procedure",
+                             "reason": ""})
+    assert plan.check(p2, df)["decisions"] == []
+
+
+def test_an_assistant_question_keeping_everyone_does_not_stand_in_for_the_cohort(df):
+    # MedGemma: "Limit to hip or knee? No, keep both" (recommended), with
+    # single-code filters as the other options
+    narrow = {"id": "cohort", "question": "Only one joint?", "recommended": "keep",
+              "options": [{"id": "keep", "label": "Keep both", "edits": [{"op": "keep"}]},
+                          {"id": "hip", "label": "Hips only", "edits": [
+                              {"op": "add_cohort_filters",
+                               "filters": [{"column": "cpt_code", "op": "in", "values": ["27130"]}]}]}]}
+    p = _study_plan(decisions=[narrow])
+    res = plan.check(p, df)
+    assert "check_cohort_cpt_code" in _ids(res)
+    p["decisions"] += res["decisions"]
+    final, _ = plan.apply_choices(p, {})
+    kept, _ = __import__("clintab.cohort", fromlist=["x"]).apply_filters(df, final["cohort_filters"])
+    assert set(kept["cpt_code"].unique()) == {27130, 27447}
+
+
+@pytest.mark.parametrize("column, when, asks", [
+    ("revision_status", "pre_procedure", True),     # gpt-oss, MedGemma, Haiku
+    ("revised", "pre_procedure", True),
+    ("years_followup", "pre_procedure", True),
+    ("length_of_stay", "pre_procedure", True),
+    ("revision_status", "follow_up", False),        # predicting at follow-up: allowed
+    ("length_of_stay", "discharge", False),
+    ("prior_revision", "pre_procedure", False),     # about the past
+    ("age", "pre_procedure", False),
+])
+def test_a_name_that_sounds_later_than_the_prediction_becomes_a_question(df, column, when, asks):
+    df = df.assign(prior_revision=df["revised"])
+    p = _study_plan(prediction_time=when, cohort_filters=HIP_KNEE_FILTER)
+    p["predictors"] = [{"column": column, "available_at": "baseline",
+                        "reason": "Known before surgery."}]
+    res = plan.check(p, df)
+    assert res["errors"] == []
+    assert (f"check_timing_{column}" in _ids(res)) is asks
+    if asks:
+        dec = res["decisions"][0]
+        assert dec["recommended"] == "leave_out" and "sounds like something recorded" in dec["question"]
+
+
+def test_an_unsure_reason_and_a_later_name_ask_once(df):
+    p = _study_plan(cohort_filters=HIP_KNEE_FILTER)
+    p["predictors"].append({"column": "revision_status", "available_at": "baseline", "reason": HEDGED})
+    res = plan.check(p, df)
+    assert _ids(res) == ["check_timing_revision_status"]
+    assert "isn't sure" in res["decisions"][0]["question"]
+
+
+REQUEST = ("I want to predict 30-day readmission for patients having a total hip "
+           "(CPT 27130) or total knee (CPT 27447) replacement, using only what we know "
+           "at the pre-operative visit.")
+
+
+def test_codes_in_the_users_request_count_when_the_question_drops_them(df):
+    # qwen3:14b: "Will this patient be readmitted within 30 days of hip or knee
+    # replacement surgery?" and no cohort filter
+    p = _study_plan(title="30-day readmission after hip/knee replacement",
+                    question="Will this patient be readmitted within 30 days of hip or knee "
+                             "replacement surgery?")
+    assert not any(i.startswith("check_cohort") for i in _ids(plan.check(p, df)))
+    res = plan.check(p, df, request=REQUEST)
+    assert "check_cohort_cpt_code" in _ids(res)
+    dec = next(d for d in res["decisions"] if d["id"] == "check_cohort_cpt_code")
+    assert dec["options"][0]["edits"][0]["filters"][0]["values"] == ["27130", "27447"]
+
+
+@pytest.mark.parametrize("request_text", [
+    "Readmission after hip or knee replacement, excluding partial hips (27125).",
+    "Readmission for every hip or knee replacement other than 27125 and 27446.",
+])
+def test_a_code_the_request_leaves_out_is_not_a_cohort(df, request_text):
+    p = _study_plan(title="Readmission", question="Readmission after joint replacement")
+    res = plan.check(p, df, request=request_text)
+    assert "check_cohort_cpt_code" not in _ids(res), res["decisions"]
+
+
+def test_propose_keeps_the_request_for_approval(sid):
+    raw = {"title": "Readmission", "question": "Readmission after hip or knee replacement",
+           "outcome": "readmission_30d", "prediction_time": "pre_procedure",
+           "models": ["LogisticRegression"],
+           "predictors": [{"column": "age", "available_at": "baseline"}]}
+    res = plan.propose(sid, raw, request=REQUEST)
+    assert res["ok"]
+    rec = plan.get(sid, res["plan_id"])
+    assert rec["request"] == REQUEST
+    assert [d["id"] for d in rec["plan"]["decisions"]] == ["check_cohort_cpt_code"]
+    locked = plan.approve(sid, res["plan_id"], {"check_cohort_cpt_code": "everyone"})
+    # the person kept everyone, so the note stays on the locked plan
+    assert any("the cohort also keeps" in w for w in locked["warnings"])

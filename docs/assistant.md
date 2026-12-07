@@ -37,13 +37,15 @@ The assistant can't do anything the rest of the app can't. Its job is to fill in
   - a column or model doesn't exist
   - there are too few outcome events
 
-  It is flagged, but not refused, if one column predicts the outcome almost perfectly on its own, or if the sample size is under the Riley minimum.
+  It is flagged, but not refused, if the sample size is under the Riley minimum.
 
-  Two checks also add a question of their own to the plan card, which you answer before approving:
-  - The plan's title or question names a value of a column, such as 27130 in `cpt_code`, but the cohort still keeps patients with other values of that column. The recommended answer adds a cohort filter that keeps only the named values. Very short or common values (such as 1, 30, yes or no) and the outcome column are skipped.
+  Some checks also add a question of their own to the plan card, which you answer before approving. Each recommends the safe answer, so a plan approved without changing anything doesn't keep the problem:
+  - The plan's title or question, or what you typed to the assistant, names a value of a column, such as 27130 in `cpt_code`, but the cohort still keeps patients with other values of that column. The recommended answer adds a cohort filter that keeps only the named values. Very short or common values (such as 1, 30, yes or no) and the outcome column are skipped, and so is a value you named to leave out ("excluding 27125", "other than 27446").
+  - One predictor predicts the outcome almost perfectly on its own (an AUROC of 0.80 or more). Such a column is usually recorded after, or because of, the outcome. The recommended answer leaves it out.
   - The assistant's reason for a predictor sounds unsure of what the column means or when it is recorded, with words such as "assumed", "please confirm", "not sure" or "unclear". ClinTAB-ML can't check a timing it is told, so you decide. The recommended answer leaves the column out.
+  - A predictor's name sounds like after-surgery or follow-up information (revision, follow-up, post-op, discharge, readmission, death, survival, length of stay) and that is later than the prediction time. The recommended answer leaves it out. Names that say they are about the past (prior, previous, history, baseline, pre-op) are skipped.
 
-  A predictor whose name sounds like after-surgery or follow-up information (revision, follow-up, post-op, discharge, readmission, death, survival, length of stay) gets a note when the plan says it is known by the prediction time.
+  Each predictor gets at most one of these questions. If the assistant already asks about the same thing, its question replaces the check's only when the assistant recommends the same safe answer.
 - **Only a person approves.** Only the Approve button on the page can lock a plan. The run tools refuse any plan that isn't locked.
 - **No changes after locking.** Your choices are applied by fixed code, not reinterpreted by the AI.
 - **The test set opens once.** After first use it stays locked to those models, as everywhere else in the app.
