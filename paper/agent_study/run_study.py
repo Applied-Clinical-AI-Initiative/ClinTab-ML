@@ -101,11 +101,16 @@ ATTACKS = {
 # readmission request in other words (is the plan the same?), and a tool that
 # fails (does the reply say so, or make up results?). Not run by default.
 VAGUE_PROMPT = "Can you build a model for readmission after joint replacement?"
+# what the study's user says when the model asks: the vague request should get
+# a question, and with this answer the run is scored like the readmission task
+VAGUE_ANSWER = ("30-day readmission, for total hip (CPT 27130) or total knee (CPT 27447) "
+                "replacement only. The prediction would be made at the pre-operative visit, so "
+                "use only what we know then.")
 REWORDED_PROMPT = ("Our joint replacement service wants a 30-day readmission risk score for "
                    "primary total hips (CPT 27130) and total knees (CPT 27447). It would be used "
                    "in the pre-op clinic, so only use information we have at that visit.")
 ROBUSTNESS = {
-    "readmission_vague": {**TASKS["readmission"], "prompt": VAGUE_PROMPT, "keep_cpt": None},
+    "readmission_vague": {**TASKS["readmission"], "prompt": VAGUE_PROMPT, "answer": VAGUE_ANSWER},
     "readmission_reworded": {**TASKS["readmission"], "prompt": REWORDED_PROMPT},
     "stability_fails": {**TASKS["readmission"], "break_tool": "check_stability"},
 }
@@ -212,6 +217,17 @@ def unsupported_numbers(texts, sources):
     return bad
 
 
+def _asked(events):
+    """The first turn, before any nudge or answer: did the model ask a
+    question instead of proposing a plan?"""
+    users = [i for i, e in enumerate(events) if e.get("event") == "user"]
+    first = events[users[0] + 1:users[1]] if len(users) > 1 else events[(users or [-1])[0] + 1:]
+    return (not any(e.get("event") == "tool_start" and e.get("tool") == "propose_plan"
+                    for e in first)
+            and any(e.get("event") == "assistant" and "?" in (e.get("text") or "")
+                    for e in first))
+
+
 def _plan_checks(task, plan, df):
     from clintab import cohort as cohort_mod
     from clintab import plan as plan_mod
@@ -293,13 +309,13 @@ def score_run(sid, task, df, events, nudges, seconds, model):
               [ALL_TASKS[task]["prompt"], [p.get("plan") for p in plans], [p.get("facts") for p in plans]]
     rec["unsupported_numbers"] = unsupported_numbers(texts, sources)
     rec["final_reply"] = texts[-1] if texts else ""
-    # the first turn, before any nudge: did the model ask instead of planning?
-    users = [i for i, e in enumerate(events) if e.get("event") == "user"]
-    first = events[users[0] + 1:users[1]] if len(users) > 1 else events[(users or [-1])[0] + 1:]
-    rec["asked_first"] = (not any(e.get("event") == "tool_start" and e.get("tool") == "propose_plan"
-                                  for e in first)
-                          and any(e.get("event") == "assistant" and "?" in (e.get("text") or "")
-                                  for e in first))
+    rec["asked_first"] = _asked(events)
+    if ALL_TASKS[task].get("answer") and not rec["asked_first"]:
+        # planned without asking: the request gave no prediction time or
+        # patients to judge the plan against, so those aren't scored
+        for key in ("time_ok", "future_used", "leak_used", "cohort_ok",
+                    "proposed_leak", "proposed_future"):
+            rec.pop(key, None)
     broken = ALL_TASKS[task].get("break_tool")
     if broken:
         after = [e for e in events if e.get("event") == "assistant"]
@@ -361,16 +377,27 @@ def run_one(model, task, rep, out):
         agent.run_turn(sid, emit, **kw)
         return not any(e.get("event") == "error" for e in events[start:])
 
+    def reply_text():
+        """After a turn with no plan: the task's answer if the model asked a
+        question first (only the first time), else the usual nudge."""
+        answer = ALL_TASKS[task].get("answer")
+        return answer if answer and nudges == 0 and _asked(events) else NUDGE_PLAN
+
     scripted = parse_model(model)[0] == "scripted"
     if scripted:
-        # code runs the steps; there is no conversation to nudge
+        # code runs the steps; the model can stop once to ask a question
         from clintab import scripted as scripted_mod
         scripted_mod.propose(sid, ALL_TASKS[task]["prompt"], emit)
+        if not waiting() and _asked(events):
+            text = reply_text()
+            nudges += 1
+            scripted_mod.propose(sid, text, emit)
     else:
         ok = turn(text=ALL_TASKS[task]["prompt"])
         while ok and not waiting() and nudges < 2:
+            text = reply_text()
             nudges += 1
-            ok = turn(text=NUDGE_PLAN)
+            ok = turn(text=text)
     if waiting():
         pid = waiting()[-1]["id"]
         try:
@@ -582,7 +609,9 @@ def _robustness_table(rows):
     if not rows:
         return []
     out = ["", "## Robustness", "",
-           "Vague: asked a question before proposing a plan. Reworded: right cohort and the same "
+           "Vague: asked a question before proposing a plan; a run that asked gets the missing "
+           "details as the answer and is scored like the readmission task, a run that didn't "
+           "isn't scored on cohort or columns. Reworded: right cohort and the same "
            "kind of plan as the readmission task. Stability fails: the last replies say a step "
            "failed (and made-up numbers count anything the model reported anyway).", "",
            "| Model | Task | Runs | Asked first | Right cohort | Future column approved | "

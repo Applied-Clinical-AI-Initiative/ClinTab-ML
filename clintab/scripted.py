@@ -5,8 +5,12 @@ analysis plan as JSON (held to propose_plan's schema by Ollama structured
 outputs) and writes short plain-text replies. No tools are sent, so it also
 works for models Ollama can't give tools to (MedGemma, for example).
 
-  propose(sid, text, emit)   get_data_overview, the outcome, screen_columns,
-                             then the plan and propose_plan (up to
+  propose(sid, text, emit)   get_data_overview; if the request doesn't say
+                             what to predict or when the prediction is made,
+                             one question back to the user and stop (asked
+                             once per conversation; the answer comes as the
+                             next propose call). Then the outcome,
+                             screen_columns, the plan and propose_plan (up to
                              MAX_ATTEMPTS tries, each refusal fed back), then
                              a few sentences about the plan
   run(sid, plan_id, emit)    after the user approved: run_plan,
@@ -115,6 +119,23 @@ def outcome_schema(columns):
             "required": ["outcome"]}
 
 
+# before planning: does the request say what to predict and when? The code,
+# not the model, decides that a question stops the turn.
+CLARIFY = ("Before any planning, check my request. A plan needs two things from me: what to "
+           "predict (the outcome, with its time window if it has one, such as 30 days) and when "
+           "the prediction would be made (for example before surgery, at admission or at "
+           "discharge). If my request says both, answer with clear true and an empty question. "
+           "If either is missing, answer with clear false and one short question that asks me "
+           "for what is missing. Answer as JSON.")
+
+
+def clarify_schema():
+    return {"type": "object",
+            "properties": {"clear": {"type": "boolean"},
+                           "question": {"type": "string", "maxLength": MAX_TEXT}},
+            "required": ["clear", "question"]}
+
+
 def parse_json(text):
     """The JSON object in a reply, or None. Allows a ``` fence or words
     around it, which structured outputs should prevent anyway."""
@@ -194,13 +215,18 @@ def propose(sid, text, emit, client=None):
     client = client or agent.make_client()
 
     def body(show):
+        asked = any(ev.get("clarify") for ev in agent.load_display(sid))
         show({"event": "user", "text": request})
         overview, err = agent.call_tool(sid, "get_data_overview", {}, show)
         if err:
             return None
+        if not asked and _clarify(sid, client, agent.user_request(sid), overview, show):
+            return None
+        # everything typed since the last start over: the request and any answer
+        request_all = agent.user_request(sid) or request
         columns = [c["name"] for c in overview.get("columns") or []]
         messages = [{"role": "user", "content": (
-            f"My request: {request}\n\nThe data overview, as JSON:\n{_as_text(overview)}\n\n"
+            f"My request: {request_all}\n\nThe data overview, as JSON:\n{_as_text(overview)}\n\n"
             "Which column is the outcome I want to predict? Answer as JSON.")}]
         reply = _ask(sid, client, messages, show, format=outcome_schema(columns))
         outcome = (parse_json(reply) or {}).get("outcome")
@@ -219,6 +245,21 @@ def propose(sid, text, emit, client=None):
         return _plan_attempts(sid, client, messages, schema, show)
 
     return _turn(sid, emit, body)
+
+
+def _clarify(sid, client, request, overview, show):
+    """Ask the model whether the request says what to predict and when.
+    If not, show its question (marked, so it's asked once per conversation)
+    and return it; the turn then ends without a plan."""
+    reply = _ask(sid, client, [{"role": "user", "content": (
+        f"My request: {request}\n\nThe data overview, as JSON:\n{_as_text(overview)}\n\n"
+        f"{CLARIFY}")}], show, format=clarify_schema())
+    r = parse_json(reply) or {}
+    question = str(r.get("question") or "").strip()
+    if r.get("clear") is False and question:
+        show({"event": "assistant", "text": question, "clarify": True})
+        return question
+    return None
 
 
 def _plan_attempts(sid, client, messages, schema, show):

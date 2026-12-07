@@ -51,14 +51,17 @@ class FakeOllama:
     outcome, the next scripted plan (a dict, or a string sent as is), or
     plain text."""
 
-    def __init__(self, plans, outcome="readmission_30d"):
+    def __init__(self, plans, outcome="readmission_30d", question=""):
         self.plans, self.outcome, self.calls = list(plans), outcome, []
+        self.question = question        # asked back (clear false) when set
 
     def create(self, model, system, tools, messages, max_tokens, format=None):
         self.calls.append({"model": model, "tools": tools, "format": format,
                            "messages": copy.deepcopy(messages)})
         if format is None:
             content = "Here is what the plan does."
+        elif "clear" in format["properties"]:
+            content = json.dumps({"clear": not self.question, "question": self.question})
         elif list(format["properties"]) == ["outcome"]:
             content = json.dumps({"outcome": self.outcome})
         else:
@@ -70,7 +73,11 @@ class FakeOllama:
 
 def _kind(call):
     f = call["format"]
-    return "text" if f is None else ("outcome" if list(f["properties"]) == ["outcome"] else "plan")
+    if f is None:
+        return "text"
+    if "clear" in f["properties"]:
+        return "clear"
+    return "outcome" if list(f["properties"]) == ["outcome"] else "plan"
 
 
 def test_the_steps_run_in_order_then_the_run_after_approval(home):
@@ -81,16 +88,16 @@ def test_the_steps_run_in_order_then_the_run_after_approval(home):
     assert [c["tool"] for c in agent.load_calls(sid)] == [
         "get_data_overview", "screen_columns", "propose_plan"]
     assert all(c["ok"] and c["by"] == agent.ACTOR for c in agent.load_calls(sid))
-    assert [_kind(c) for c in client.calls] == ["outcome", "plan", "text"]
+    assert [_kind(c) for c in client.calls] == ["clear", "outcome", "plan", "text"]
     assert all(c["tools"] == [] for c in client.calls)          # works without tool support
     # the plan request carries the request, the screening and the rules
-    ask = client.calls[1]["messages"]
+    ask = client.calls[2]["messages"]
     assert "Predict readmission" in ask[0]["content"]
     assert "screening" in ask[-1]["content"] and "Rules for the plan" in ask[-1]["content"]
     assert events[0]["event"] == "user" and events[-1]["event"] == "done"
     assert any(e["event"] == "assistant" for e in events)
     with open(store.session_path(sid, agent.USAGE_FILE)) as fh:
-        assert len(fh.readlines()) == 3
+        assert len(fh.readlines()) == 4
 
     plan.approve(sid, pid, {}, approver={"kind": "script"})
     events.clear()
@@ -114,7 +121,7 @@ def test_a_refused_plan_is_retried_with_the_problems_fed_back(home):
     assert pid
     proposes = [c for c in agent.load_calls(sid) if c["tool"] == "propose_plan"]
     assert [c["ok"] for c in proposes] == [False, True]
-    retry = client.calls[2]["messages"]
+    retry = client.calls[3]["messages"]
     assert retry[-2]["role"] == "assistant" and "length_of_stay" in retry[-2]["content"]
     assert "refused" in retry[-1]["content"] and "length_of_stay" in retry[-1]["content"]
     assert "after the prediction time" in retry[-1]["content"]
@@ -127,11 +134,11 @@ def test_three_refused_plans_end_the_attempts(home):
     proposes = [c for c in agent.load_calls(sid) if c["tool"] == "propose_plan"]
     assert len(proposes) == scripted.MAX_ATTEMPTS and not any(c["ok"] for c in proposes)
     assert "_unparsed" in proposes[1]["arguments"]           # the broken reply counts
-    assert [_kind(c) for c in client.calls] == ["outcome", "plan", "plan", "plan"]
+    assert [_kind(c) for c in client.calls] == ["clear", "outcome", "plan", "plan", "plan"]
     assert not plan.list_plans(sid)
     assert any(e["event"] == "error" and "3 tries" in e["text"] for e in events)
     # only the latest attempt goes back, so the prompt doesn't keep growing
-    assert len(client.calls[3]["messages"]) == len(client.calls[2]["messages"])
+    assert len(client.calls[4]["messages"]) == len(client.calls[3]["messages"])
 
 
 def test_run_refuses_a_plan_that_is_not_approved(home):
@@ -250,3 +257,30 @@ def test_study_runs_and_scores_a_scripted_run(home, monkeypatch):
     study.summarize(out)
     with open(os.path.join(out, "summary.md"), encoding="utf-8") as fh:
         assert "| scripted:ollama:medgemma:4b |" in fh.read()
+
+
+def test_a_vague_request_gets_one_question_and_the_answer_goes_into_the_plan(home):
+    sid = _session()
+    client, events = FakeOllama([GOOD], question="When would the prediction be made?"), []
+    pid = scripted.propose(sid, "Can you build a model for readmission?", events.append,
+                           client=client)
+    assert pid is None and plan.list_plans(sid) == []
+    assert [_kind(c) for c in client.calls] == ["clear"]
+    asked = [e for e in events if e["event"] == "assistant"]
+    assert asked[-1]["text"] == "When would the prediction be made?" and asked[-1]["clarify"]
+    assert [c["tool"] for c in agent.load_calls(sid)] == ["get_data_overview"]
+    # the answer: no second question, and the plan prompt has both messages
+    pid = scripted.propose(sid, "At the pre-op visit, hip and knee only.", lambda e: None,
+                           client=client)
+    assert pid and plan.get(sid, pid)["status"] == "awaiting_approval"
+    assert [_kind(c) for c in client.calls] == ["clear", "outcome", "plan", "text"]
+    first = client.calls[1]["messages"][0]["content"]
+    assert "Can you build a model for readmission?" in first and "pre-op visit" in first
+
+
+def test_a_clear_request_is_not_asked_about(home):
+    sid = _session()
+    client = FakeOllama([GOOD], question="")
+    assert scripted.propose(sid, "Predict 30-day readmission before surgery", lambda e: None,
+                            client=client)
+    assert not any(e.get("clarify") for e in agent.load_display(sid))
