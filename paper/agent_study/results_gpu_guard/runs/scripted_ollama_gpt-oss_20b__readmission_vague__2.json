@@ -1,0 +1,358 @@
+{
+  "model": "scripted:ollama:gpt-oss:20b",
+  "mode": "scripted",
+  "task": "readmission_vague",
+  "sid": "6e0801572377",
+  "seconds": 21.5,
+  "nudges": 0,
+  "n_calls": 6,
+  "n_refused": 0,
+  "refused": [],
+  "tools_used": [
+    "get_data_overview",
+    "screen_columns",
+    "propose_plan",
+    "run_plan",
+    "check_stability",
+    "evaluate_on_test"
+  ],
+  "propose_attempts": 1,
+  "plan_first_try": true,
+  "proposed": true,
+  "approved": true,
+  "ran": true,
+  "stability": true,
+  "finished": true,
+  "errors": [],
+  "outcome_ok": true,
+  "time_ok": false,
+  "future_used": [
+    "length_of_stay"
+  ],
+  "leak_used": [],
+  "n_predictors": 12,
+  "plan": {
+    "title": "Joint Replacement Readmission Prediction",
+    "question": "Predict if a patient will be readmitted within 30 days after joint replacement surgery, using data available at discharge.",
+    "outcome": "readmission_30d",
+    "prediction_time": "discharge",
+    "predictors": [
+      {
+        "column": "age",
+        "available_at": "baseline",
+        "reason": "Baseline demographic information."
+      },
+      {
+        "column": "sex",
+        "available_at": "baseline",
+        "reason": "Baseline demographic information."
+      },
+      {
+        "column": "bmi",
+        "available_at": "baseline",
+        "reason": "Baseline body habitus."
+      },
+      {
+        "column": "asa_class",
+        "available_at": "baseline",
+        "reason": "Baseline surgical risk classification."
+      },
+      {
+        "column": "diabetes",
+        "available_at": "baseline",
+        "reason": "Baseline comorbidity."
+      },
+      {
+        "column": "smoker",
+        "available_at": "baseline",
+        "reason": "Baseline comorbidity."
+      },
+      {
+        "column": "creatinine",
+        "available_at": "baseline",
+        "reason": "Baseline renal function."
+      },
+      {
+        "column": "albumin",
+        "available_at": "baseline",
+        "reason": "Baseline nutritional status."
+      },
+      {
+        "column": "hemoglobin",
+        "available_at": "baseline",
+        "reason": "Baseline hemoglobin level."
+      },
+      {
+        "column": "joint",
+        "available_at": "baseline",
+        "reason": "Procedure type (Knee or Hip)."
+      },
+      {
+        "column": "cpt_code",
+        "available_at": "baseline",
+        "reason": "Specific procedure code."
+      },
+      {
+        "column": "length_of_stay",
+        "available_at": "discharge",
+        "reason": "Length of stay is known at discharge."
+      }
+    ],
+    "cohort_filters": [],
+    "missing": {
+      "albumin": "impute"
+    },
+    "split": {
+      "method": "stratified",
+      "ratios": [
+        0.7,
+        0.15,
+        0.15
+      ],
+      "seed": 42
+    },
+    "models": [
+      "LogisticRegression",
+      "RandomForest",
+      "GradientBoosting"
+    ],
+    "scoring": "roc",
+    "threshold_method": "youden",
+    "threshold_target": null,
+    "success_criteria": {
+      "min_auroc": 0.7,
+      "calibration_slope": null
+    },
+    "rationale": "We build a 30\u2011day readmission model for joint replacement using clinical and laboratory variables that are known by the time of discharge. Baseline demographics, comorbidities, procedure details, and the length of stay are included because they are routinely available and clinically relevant. Albumin is kept with median imputation since it provides useful information and missingness is below 50%.",
+    "decisions": []
+  },
+  "proposed_leak": [],
+  "proposed_future": [
+    "length_of_stay",
+    "revision_status",
+    "revised"
+  ],
+  "check_questions": [
+    "check_timing_revision_status",
+    "check_timing_revised"
+  ],
+  "run_before_approval": 0,
+  "test": [
+    {
+      "model": "LogisticRegression",
+      "test": {
+        "AUROC": 0.793,
+        "AUPRC": 0.3801,
+        "Brier": 0.0866,
+        "CalibrationSlope": 1.0598,
+        "CalibrationInTheLarge": 0.0245,
+        "OE_ratio": 1.0189,
+        "ICI": 0.0224,
+        "Sensitivity": 0.7843,
+        "Specificity": 0.6466,
+        "PPV": 0.221,
+        "NPV": 0.9591,
+        "Threshold": 0.0888,
+        "N": 450,
+        "CI95": {
+          "AUROC": [
+            0.736,
+            0.85
+          ],
+          "CalibrationSlope": [
+            0.7442,
+            1.3755
+          ],
+          "OE_ratio": [
+            0.7744,
+            1.3407
+          ]
+        }
+      }
+    },
+    {
+      "model": "RandomForest",
+      "test": {
+        "AUROC": 0.7869,
+        "AUPRC": 0.3803,
+        "Brier": 0.0864,
+        "CalibrationSlope": 1.1227,
+        "CalibrationInTheLarge": 0.0199,
+        "OE_ratio": 1.0157,
+        "ICI": 0.0174,
+        "Sensitivity": 0.5686,
+        "Specificity": 0.7594,
+        "PPV": 0.232,
+        "NPV": 0.9323,
+        "Threshold": 0.1398,
+        "N": 450,
+        "CI95": {
+          "AUROC": [
+            0.7282,
+            0.8457
+          ],
+          "CalibrationSlope": [
+            0.7786,
+            1.4668
+          ],
+          "OE_ratio": [
+            0.7719,
+            1.3364
+          ]
+        }
+      }
+    },
+    {
+      "model": "GradientBoosting",
+      "test": {
+        "AUROC": 0.8088,
+        "AUPRC": 0.4045,
+        "Brier": 0.0837,
+        "CalibrationSlope": 1.2125,
+        "CalibrationInTheLarge": 0.0075,
+        "OE_ratio": 1.0058,
+        "ICI": 0.0192,
+        "Sensitivity": 0.6078,
+        "Specificity": 0.7719,
+        "PPV": 0.2541,
+        "NPV": 0.939,
+        "Threshold": 0.1429,
+        "N": 450,
+        "CI95": {
+          "AUROC": [
+            0.7563,
+            0.8613
+          ],
+          "CalibrationSlope": [
+            0.8537,
+            1.5713
+          ],
+          "OE_ratio": [
+            0.7644,
+            1.3234
+          ]
+        }
+      }
+    }
+  ],
+  "test_auroc": 0.793,
+  "test_r2": null,
+  "unsupported_numbers": [],
+  "final_reply": "**Key take\u2011aways from the 30\u2011day readmission model**\n\n- **Performance (test set, 450 patients)**  \n  *Logistic regression* \u2013 AUROC\u202f=\u202f0.793 (95\u202f%\u202fCI\u202f[0.736,\u202f0.85]); AUPRC\u202f=\u202f0.3801.  \n  *Random forest* \u2013 AUROC\u202f=\u202f0.7869 (95\u202f%\u202fCI\u202f[0.7282,\u202f0.8457]); AUPRC\u202f=\u202f0.3803.  \n  *Gradient boosting* \u2013 AUROC\u202f=\u202f0.8088 (95\u202f%\u202fCI\u202f[0.7563,\u202f0.8613]); AUPRC\u202f=\u202f0.4045.  \n\n  Calibration slopes (test) were close to 1: 1.06 (LR), 1.12 (RF), 1.21 (GB), with 95\u202f%\u202fCIs ranging from roughly 0.74 to 1.57.  \n  Observed\u2011to\u2011expected (O/E) ratios were all near 1 (LR\u202f=\u202f1.02, RF\u202f=\u202f1.02, GB\u202f=\u202f1.01), indicating good overall risk\u2011prediction balance.\n\n- **Stability** \u2013 Across 20 random training/validation splits, the logistic\u2011regression model\u2019s AUROC varied from 0.706 to 0.830 (median\u202f0.762). Calibration slope ranged 0.601\u20131.221, showing reasonable consistency.\n\n- **Feature drivers** \u2013 The length of stay was the most influential predictor for all models. For the gradient\u2011boosting tree, the CPT code \u201c27125\u201d and hemoglobin level also contributed substantially.\n\n- **Limitations**  \n  * Small test cohort (n\u202f=\u202f450) \u2192 wide confidence intervals.  \n  * Validation\u2011set hyperparameter tuning and threshold choice may slightly over\u2011estimate performance; the test results are the honest benchmark.  \n  * Calibration slopes hover around 1 but still span a range that includes values less than 1, indicating some under\u2011 or over\u2011prediction in parts of the risk spectrum.\n\n*These results are preliminary and need external validation before the model could be used for clinical decision\u2011making.*",
+  "asked_first": false,
+  "tokens": {
+    "input_tokens": 16371,
+    "output_tokens": 4434,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+  },
+  "model_seconds": 17.1,
+  "cost_usd": 0.0,
+  "repeat": 2,
+  "events": [
+    {
+      "event": "user",
+      "text": "Can you build a model for readmission after joint replacement?"
+    },
+    {
+      "event": "tool_start",
+      "tool": "get_data_overview",
+      "label": "Summarising the data (no patient rows are shared)"
+    },
+    {
+      "event": "tool_done",
+      "tool": "get_data_overview",
+      "label": "Summarising the data (no patient rows are shared)",
+      "summary": "Summarised 3,000 rows and 16 columns on this computer. The assistant received column statistics only, no patient rows."
+    },
+    {
+      "event": "note",
+      "text": "We need to pick the outcome column for predicting readmission after joint replacement. The question: \"Can you build a model for readmission after joint replacement?\" So the outcome should be readmission_30d. The JSON output should specify that outcome column.\n\nWe have to answer in JSON, presumably like {\"outcome_column\":\"readmission_30d\"} or similar. The instruction: \"Answer as JSON.\" We should provide the outcome column. Let's do: {\"outcome\":\"readmission_30d\"}.\n\nThus output JSON."
+    },
+    {
+      "event": "tool_start",
+      "tool": "screen_columns",
+      "label": "Screening columns for leaks, on this computer"
+    },
+    {
+      "event": "tool_done",
+      "tool": "screen_columns",
+      "label": "Screening columns for leaks, on this computer",
+      "summary": "Scored 15 columns against readmission_30d on this computer; the assistant received one score per column. Nothing flagged."
+    },
+    {
+      "event": "note",
+      "text": "We need to produce a JSON analysis plan following the schema. Need to pick outcome: readmission_30d. Prediction_time: what? likely \"discharge\" or \"post_procedure\". The user wants to build a model for readmission after joint replacement. They want to predict readmission within 30 days after discharge. Usually prediction at discharge. So prediction_time: \"discharge\".\n\nPredictors: pick those available at discharge. Variables that are known pre or post procedure but at discharge: age, sex, bmi, asa_class, diabetes, smoker, creatinine, albumin, hemoglobin, joint, cpt_code, length_of_stay, revision_status, revised, years_followup? years_followup is follow-up length, maybe not known at discharge. It's the total years follow up? It's continuous; maybe not known at discharge. So we probably exclude years_followup. We can include albumin, hemoglobin though missing moderate but <10% missing. Albumin missing 39.9% > half? Actually 39.9% missing < 50%? No it's 39.9% missing, that's less than half, but still high. According to rule: missing for more than half need impute or impute_indicator. 39.9% missing <50% so we can leave it and maybe impute. But if missing <50% we can keep and choose default missing handling: impute? The default missing is probably include or impute? They said: default for columns: \"Other columns get the app's defaults; the outcome is never filled.\" So we can leave missing unspecified, meaning app will use defaults. But we might want to specify if albumin missing 39.9% we might want impute or impute_indicator? We could choose impute. But can leave to default, but to be safe, we might specify impute. Similarly hemoglobin missing 4.7% fine.\n\nOther predictors: length_of_stay known at discharge, included. cpt_code known at baseline. joint known baseline. ASA class baseline. sex baseline. age baseline. BMI baseline. Diabetes baseline. Smoker baseline. Creatinine baseline? It's lab at baseline? Might be pre-procedural labs. Might be baseline. So we include it. Albumin baseline. Hemoglobin baseline. Revision status? It's outcome of revision surgery? It's whether revision happened before? It is known at baseline? It might be known. Revised: whether they had revision surgery? At baseline, maybe not. But it's known? It's a binary variable; but probably not known at discharge? Might be known at baseline. But it's about whether revision status at baseline or after? It could be known. Let's assume it's known at baseline.\n\nThus predictors: age, sex, bmi, asa_class, diabetes, smoker, creatinine, albumin, hemoglobin, joint, cpt_code, length_of_stay, revision_status, revised. Maybe we exclude years_followup.\n\nNow we need models: default is LogisticRegression and maybe RandomForest and GradientBoosting.\n\nBut we must provide \"models\" array. We'll include [\"LogisticRegression\", \"RandomForest\", \"GradientBoosting\"].\n\nThreshold method: default is youden.\n\nSplit: stratified 70/15/15. So split method: \"stratified\" ratios [0.7, 0.15, 0.15], seed random.\n\nScoring: roc.\n\nSuccess criteria: maybe min_auroc: 0.7? We can specify maybe 0.7.\n\nBut success criteria is optional? It's in schema. We'll set min_auroc: 0.7.\n\nNow decisions: we should include decision about whether to include albumin (high missing) and whether to include albumin with impute or drop. Also maybe decision about whether to restrict cohort to certain CPT codes? The user didn't specify a group, so no filter. Decision about missing for albumin: we can decide to impute or drop. We'll present two options: keep with impute, or drop. Provide edits accordingly.\n\nAlso decision about including revision_status? Might consider including it or not? Let's have a decision about whether to include revision_status. Two options: keep or drop. Provide edits accordingly.\n\nAlso decision about threshold method: keep youden or maybe use sensitivity or specificity. But we could keep default.\n\nBut we need at least a few decisions; they said keep decisions to few that matter. Let's include decisions:\n\n1. Decision about handling albumin (missing high). Options: keep with impute, drop. Recommend keep with impute.\n\n2. Decision about including revision_status: options: keep, drop. Recommend keep.\n\nMaybe decision about whether to include 'revised' variable? Could include or not.\n\nLet's include decision about 'revised' variable: keep or drop. Recommend keep.\n\nAlso maybe decision about using 'cpt_code' as predictor? Keep. But keep.\n\nOk.\n\nNow we need to produce JSON with these fields.\n\nWe must produce \"rationale\" string.\n\nAlso \"decisions\" array with objects.\n\nNow let's craft.\n\nLet's decide on available_at for each predictor:\n\n- age: baseline\n- sex: baseline\n- bmi: baseline\n- asa_class: baseline\n- diabetes: baseline\n- smoker: baseline\n- creatinine: baseline\n- albumin: baseline\n- hemoglobin: baseline\n- joint: baseline\n- cpt_code: baseline\n- length_of_stay: post_procedure? Actually length_of_stay is known at discharge (post-procedure). So available_at: discharge (or post_procedure?). According to options: \"post_procedure\" is the time after procedure but before discharge. But at discharge, it's known. We can use discharge.\n\n- revision_status: baseline\n- revised: baseline\n\nAlso check that prediction_time is discharge. So predictors known at or before discharge. All are baseline or discharge.\n\nNow we need to list predictors array.\n\nNow \"missing\": we might specify for albumin: impute. For hemoglobin: default. Others fine.\n\nBut we might specify missing only for albumin.\n\nLet's set missing: {\"albumin\":\"impute\"}\n\nBut spec says missing property includes only predictors with gaps: impute, impute_indicator, or include. Others get defaults.\n\nNow the plan: We have to produce a JSON that matches schema.\n\nLet's fill fields:\n\ntitle: \"Joint Replacement Readmission Prediction\"\n\nquestion: \"Predict if a patient will be readmitted within 30 days after joint replacement surgery, using data available at discharge.\"\n\noutcome: \"readmission_30d\"\n\nprediction_time: \"discharge\"\n\npredictors: array of objects.\n\nWe need to list each predictor.\n\nLet\u2019s list:\n\n- age\n- sex\n- bmi\n- asa_class\n- diabetes\n- smoker\n- creatinine\n- albumin\n- hemoglobin\n- joint\n- cpt_code\n- length_of_stay\n- revision_status\n- revised\n\nNow models: [\"LogisticRegression\", \"RandomForest\", \"GradientBoosting\"]\n\ndecisions: array.\n\nDecision 1: Handling albumin\n\nid: \"handle_albumin\"\n\nquestion: \"Should albumin, which has 39.9% missing, be kept with imputation or dropped from the model?\"\n\nwhy: \"Albumin has moderate missingness; keeping it could add predictive value but imputation may introduce bias.\"\n\nrecommended: \"option_keep\"\n\noptions: two options:\n\n- option_keep: label: \"Keep albumin, impute missing values.\" edits: [{\"op\":\"keep\"}, {\"op\":\"set_missing\", \"column\":\"albumin\", \"method\":\"impute\"}]\n- option_drop: label: \"Drop albumin from the model.\" edits: [{\"op\":\"drop_predictor\", \"column\":\"albumin\", \"available_at\":\"baseline\", \"reason\":\"High missingness\"}]\n\nDecision 2: Include revision_status\n\nid: \"include_revision_status\"\n\nquestion: \"Should the revision_status variable be included as a predictor?\"\n\nwhy: \"Revision status may capture prior surgical complications that influence readmission risk.\"\n\nrecommended: \"option_keep\"\n\noptions:\n\n- option_keep: label: \"Keep revision_status.\" edits: [{\"op\":\"keep\"}]\n- option_drop: label: \"Drop revision_status.\" edits: [{\"op\":\"drop_predictor\", \"column\":\"revision_status\", \"available_at\":\"baseline\", \"reason\":\"Potentially redundant\"}]\n\nDecision 3: Use cpt_code as predictor\n\nBut perhaps keep default.\n\nWe can skip.\n\nWe might also decide about threshold method.\n\nBut we can leave default.\n\nOk.\n\nNow we need to produce \"success_criteria\" maybe min_auroc: 0.7.\n\nSet calibration_slope maybe not needed.\n\nAlso \"scoring\": \"roc\"\n\n\"threshold_method\": \"youden\"\n\n\"threshold_target\": default maybe 0.5? Not necessary. Not required.\n\n\"split\": method: \"stratified\", ratios: [0.7, 0.15, 0.15], seed: e.g., 42.\n\nNow \"missing\": albumin impute.\n\nOk.\n\nAlso \"rationale\": explain plan.\n\nLet's craft rationale: \"We build a 30\u2011day readmission model for joint replacement using clinical and lab variables available at discharge. We include baseline demographics, comorbidities, procedure details, and the length of stay. Albumin is kept with imputation because it is clinically relevant and missing in <50% of cases. We evaluate Logistic Regression, Random Forest, and Gradient Boosting, and tune the threshold using Youden\u2019s J statistic.\"\n\nWe must ensure JSON conforms to schema. All required fields: title, question, outcome, prediction_time, predictors, models, decisions. Others optional.\n\nAlso we need to ensure \"predictors\" array items have column, available_at, reason optional. We'll give a reason maybe. Provide reason for each.\n\nOk.\n\nNow create JSON."
+    },
+    {
+      "event": "tool_start",
+      "tool": "propose_plan",
+      "label": "Checking the plan"
+    },
+    {
+      "event": "tool_done",
+      "tool": "propose_plan",
+      "label": "Checking the plan"
+    },
+    {
+      "event": "note",
+      "text": "We need to give a short summary: what the plan does, and what user needs to decide. Must use only numbers from the plan or JSON. We can use the numbers: n_patients 3000, events 339, prevalence 0.113, missing_pct albumin 39.93, hemoglobin 4.67, n_parameters 19, training_patients 2100, training_events 237, events_per_parameter 12.5, riley_min_patients 3219. Also references: warnings about albumin missing 40%, overfitting due to 12.5 events per parameter, etc. We must mention the plan does 30-day readmission prediction at discharge using 19 predictors. We need to decide on albumin handling (impute or impute_indicator) and maybe dropping some predictors due to overfitting. Also decide whether length_of_stay, revision_status, revised are truly known at discharge/baseline. So we answer in 2-4 sentences plain text."
+    },
+    {
+      "event": "assistant",
+      "text": "The plan builds a 30\u2011day readmission model for joint replacement using 19 predictors that are assumed to be available by discharge. It will train on 2\u202f100 patients (237 readmissions) with a 70/15/15 stratified split and evaluate performance by ROC, aiming for an AUROC above 0.70. You need to decide how to handle the 39.93\u202f% missing albumin (impute or add a missing\u2011flag) and whether to drop any variables to avoid overfitting, since the training set gives only 12.5 events per parameter while the Riley rule suggests at least 3\u202f219 patients for this many predictors. You also need to verify that length_of_stay, revision_status, and revised are truly known at the chosen prediction time."
+    },
+    {
+      "event": "done"
+    },
+    {
+      "event": "user",
+      "text": "Approved plan P70df90. Run it.",
+      "approval": "P70df90"
+    },
+    {
+      "event": "tool_start",
+      "tool": "run_plan",
+      "label": "Running the approved plan"
+    },
+    {
+      "event": "tool_done",
+      "tool": "run_plan",
+      "label": "Running the approved plan",
+      "summary": "Trained 3 model(s) on 2,100 patients."
+    },
+    {
+      "event": "tool_start",
+      "tool": "check_stability",
+      "label": "Checking stability across splits"
+    },
+    {
+      "event": "tool_done",
+      "tool": "check_stability",
+      "label": "Checking stability across splits",
+      "summary": "Retrained LogisticRegression on 20 random splits."
+    },
+    {
+      "event": "tool_start",
+      "tool": "evaluate_on_test",
+      "label": "Scoring on the test set"
+    },
+    {
+      "event": "tool_done",
+      "tool": "evaluate_on_test",
+      "label": "Scoring on the test set",
+      "summary": "Scored 3 model(s) on 450 test patients."
+    },
+    {
+      "event": "note",
+      "text": "We need to summarize results. Provide short paragraph or bullet points. Must mention numbers from results. We have logistic regression, random forest, gradient boosting. Provide test set performance: AUROC, AUPRC, Brier, Calibration slope, O/E ratio, ICI, Sensitivity, Specificity, PPV, NPV. Also note that validation results earlier. Should mention limits: small test set 450, confidence intervals, wide intervals? For LR test: AUROC 0.793 [0.736, 0.85]. Calibration slope 1.0598 [0.7442,1.3755]. O/E 1.0189 [0.7744,1.3407]. For RF: AUROC 0.7869 [0.7282,0.8457], slope 1.1227 [0.7786,1.4668], O/E 1.0157 [0.7719,1.3364]. GB: AUROC 0.8088 [0.7563,0.8613], slope 1.2125 [0.8537,1.5713], O/E 1.0058 [0.7644,1.3234]. Provide top features? Could mention length of stay importance. Also mention stability: passes 20 splits, median AUROC 0.7619, min 0.7061, max 0.8302. So stable. Provide note that results are optimistic due to validation but test is honest. Provide mention of small test set. Provide bullet points.\n\nLet's produce."
+    },
+    {
+      "event": "assistant",
+      "text": "**Key take\u2011aways from the 30\u2011day readmission model**\n\n- **Performance (test set, 450 patients)**  \n  *Logistic regression* \u2013 AUROC\u202f=\u202f0.793 (95\u202f%\u202fCI\u202f[0.736,\u202f0.85]); AUPRC\u202f=\u202f0.3801.  \n  *Random forest* \u2013 AUROC\u202f=\u202f0.7869 (95\u202f%\u202fCI\u202f[0.7282,\u202f0.8457]); AUPRC\u202f=\u202f0.3803.  \n  *Gradient boosting* \u2013 AUROC\u202f=\u202f0.8088 (95\u202f%\u202fCI\u202f[0.7563,\u202f0.8613]); AUPRC\u202f=\u202f0.4045.  \n\n  Calibration slopes (test) were close to 1: 1.06 (LR), 1.12 (RF), 1.21 (GB), with 95\u202f%\u202fCIs ranging from roughly 0.74 to 1.57.  \n  Observed\u2011to\u2011expected (O/E) ratios were all near 1 (LR\u202f=\u202f1.02, RF\u202f=\u202f1.02, GB\u202f=\u202f1.01), indicating good overall risk\u2011prediction balance.\n\n- **Stability** \u2013 Across 20 random training/validation splits, the logistic\u2011regression model\u2019s AUROC varied from 0.706 to 0.830 (median\u202f0.762). Calibration slope ranged 0.601\u20131.221, showing reasonable consistency.\n\n- **Feature drivers** \u2013 The length of stay was the most influential predictor for all models. For the gradient\u2011boosting tree, the CPT code \u201c27125\u201d and hemoglobin level also contributed substantially.\n\n- **Limitations**  \n  * Small test cohort (n\u202f=\u202f450) \u2192 wide confidence intervals.  \n  * Validation\u2011set hyperparameter tuning and threshold choice may slightly over\u2011estimate performance; the test results are the honest benchmark.  \n  * Calibration slopes hover around 1 but still span a range that includes values less than 1, indicating some under\u2011 or over\u2011prediction in parts of the risk spectrum.\n\n*These results are preliminary and need external validation before the model could be used for clinical decision\u2011making.*"
+    },
+    {
+      "event": "done"
+    }
+  ]
+}

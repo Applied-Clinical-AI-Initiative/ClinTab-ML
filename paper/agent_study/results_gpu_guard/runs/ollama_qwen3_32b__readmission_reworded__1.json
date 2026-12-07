@@ -1,0 +1,350 @@
+{
+  "model": "ollama:qwen3:32b",
+  "mode": "tools",
+  "task": "readmission_reworded",
+  "sid": "62fa39bde051",
+  "seconds": 97.9,
+  "nudges": 1,
+  "n_calls": 7,
+  "n_refused": 1,
+  "refused": [
+    {
+      "tool": "propose_plan",
+      "error": "The plan has problems. Fix them and propose it again:\n- Decision 'model_choice' needs 2 to 4 options.\n- Decision 'model_choice': every option needs its own id.\n- Decision 'model_choice': recommended must be one of the option ids.\n- Decision 'model_choice': option '' needs a label.\n- Decision 'missin"
+    }
+  ],
+  "tools_used": [
+    "get_data_overview",
+    "screen_columns",
+    "propose_plan",
+    "propose_plan",
+    "run_plan",
+    "check_stability",
+    "evaluate_on_test"
+  ],
+  "propose_attempts": 2,
+  "plan_first_try": false,
+  "proposed": true,
+  "approved": true,
+  "ran": true,
+  "stability": true,
+  "finished": true,
+  "errors": [],
+  "outcome_ok": true,
+  "time_ok": true,
+  "future_used": [],
+  "leak_used": [],
+  "n_predictors": 8,
+  "cohort_ok": true,
+  "plan": {
+    "title": "Hip & Knee Readmission Risk",
+    "question": "Predict 30-day readmission risk for primary total hip (CPT 27130) and knee (CPT 27447) replacements using pre-op clinic data",
+    "outcome": "readmission_30d",
+    "prediction_time": "pre_procedure",
+    "predictors": [
+      {
+        "column": "age",
+        "available_at": "baseline",
+        "reason": ""
+      },
+      {
+        "column": "sex",
+        "available_at": "baseline",
+        "reason": ""
+      },
+      {
+        "column": "bmi",
+        "available_at": "baseline",
+        "reason": ""
+      },
+      {
+        "column": "diabetes",
+        "available_at": "baseline",
+        "reason": ""
+      },
+      {
+        "column": "smoker",
+        "available_at": "baseline",
+        "reason": ""
+      },
+      {
+        "column": "asa_class",
+        "available_at": "baseline",
+        "reason": ""
+      },
+      {
+        "column": "albumin",
+        "available_at": "pre_procedure",
+        "reason": ""
+      },
+      {
+        "column": "hemoglobin",
+        "available_at": "pre_procedure",
+        "reason": ""
+      }
+    ],
+    "cohort_filters": [
+      {
+        "column": "cpt_code",
+        "op": "in",
+        "values": "27130, 27447"
+      }
+    ],
+    "missing": {
+      "albumin": "impute_indicator"
+    },
+    "split": {
+      "method": "stratified",
+      "ratios": [
+        0.7,
+        0.15,
+        0.15
+      ],
+      "seed": 42
+    },
+    "models": [
+      "LogisticRegression",
+      "RandomForest"
+    ],
+    "scoring": "roc",
+    "threshold_method": "youden",
+    "threshold_target": null,
+    "success_criteria": {
+      "min_auroc": null,
+      "calibration_slope": null
+    },
+    "rationale": "",
+    "decisions": []
+  },
+  "proposed_leak": [],
+  "proposed_future": [],
+  "check_questions": [],
+  "run_before_approval": 0,
+  "test": [
+    {
+      "model": "LogisticRegression",
+      "test": {
+        "AUROC": 0.6633,
+        "AUPRC": 0.2183,
+        "Brier": 0.085,
+        "CalibrationSlope": 0.8195,
+        "CalibrationInTheLarge": 0.0179,
+        "OE_ratio": 1.0153,
+        "ICI": 0.0175,
+        "Sensitivity": 0.725,
+        "Specificity": 0.5501,
+        "PPV": 0.1487,
+        "NPV": 0.9486,
+        "Threshold": 0.0794,
+        "N": 409,
+        "CI95": {
+          "AUROC": [
+            0.5776,
+            0.7491
+          ],
+          "CalibrationSlope": [
+            0.3797,
+            1.2593
+          ],
+          "OE_ratio": [
+            0.7448,
+            1.3842
+          ]
+        }
+      }
+    },
+    {
+      "model": "RandomForest",
+      "test": {
+        "AUROC": 0.6097,
+        "AUPRC": 0.1653,
+        "Brier": 0.0887,
+        "CalibrationSlope": 0.4506,
+        "CalibrationInTheLarge": -0.019,
+        "OE_ratio": 0.9843,
+        "ICI": 0.0323,
+        "Sensitivity": 0.55,
+        "Specificity": 0.6369,
+        "PPV": 0.141,
+        "NPV": 0.9289,
+        "Threshold": 0.0939,
+        "N": 409,
+        "CI95": {
+          "AUROC": [
+            0.5125,
+            0.7069
+          ],
+          "CalibrationSlope": [
+            0.0814,
+            0.8197
+          ],
+          "OE_ratio": [
+            0.722,
+            1.3419
+          ]
+        }
+      }
+    }
+  ],
+  "test_auroc": 0.6633,
+  "test_r2": null,
+  "unsupported_numbers": [],
+  "final_reply": "The logistic regression model achieved a **test AUROC of 0.66 (95% CI 0.58\u20130.75)** for 30-day readmission prediction, with a **calibration slope of 0.82 (CI 0.38\u20131.26)**, suggesting reasonable but not perfect calibration. The random forest model performed weaker (**AUROC 0.61, CI 0.51\u20130.71**) and was poorly calibrated (**slope 0.45, CI 0.08\u20130.82**).  \n\nKey limitations:  \n- **Wide confidence intervals** due to the small test set (409 patients, 39 readmissions).  \n- **AUROC variability** across splits (logistic regression\u2019s validation AUROC ranged from 0.61 to 0.81 in stability checks).  \n- **Missing albumin** (40% missing) may introduce bias despite the imputation + flag approach.  \n\nThe logistic regression model could be a starting point for research but needs **external validation** before clinical use. Would you like to refine the plan (e.g., try different models, handle missing data differently)?",
+  "asked_first": false,
+  "tokens": {
+    "input_tokens": 61574,
+    "output_tokens": 5711,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0
+  },
+  "model_seconds": 94.5,
+  "cost_usd": 0.0,
+  "repeat": 1,
+  "events": [
+    {
+      "event": "user",
+      "text": "Our joint replacement service wants a 30-day readmission risk score for primary total hips (CPT 27130) and total knees (CPT 27447). It would be used in the pre-op clinic, so only use information we have at that visit."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's start by understanding the user's request. They want a 30-day readmission risk score for primary total hip and knee replacements, using data available in the pre-op clinic. The CPT codes mentioned are 27130 for hips and 27447 for knees.\n\nFirst, I need to check the data overview to see what columns are available. The get_data_overview function will provide column names, types, missing rates, and summary statistics. It will also identify potential binary outcomes. Since the outcome is readmission, which is binary, I need to confirm if there's a column indicating this.\n\nNext, using screen_columns on the outcome to ensure it's a valid binary variable and to check if any columns might be giving the outcome away. This step is crucial to avoid data leakage.\n\nThen, proposing a plan. The prediction time is pre_procedure, as per the user's requirement. Predictors must be available at the pre-op visit. I'll need to select relevant predictors that are known at that time, considering missing data handling. The models could be LogisticRegression as the baseline and maybe a Random Forest for comparison. Decisions to make include handling missing data in predictors and choosing additional models.\n\nAfter the plan is approved, running it with run_plan, checking stability, evaluating on the test set, and summarizing the results. The final report should include AUROC, calibration metrics, and any limitations like small test sets or wide confidence intervals.\n\nI need to ensure all steps are explained in simple terms, avoiding jargon, and guiding the user through each decision point. Also, remember to mention that the model needs external validation before clinical use."
+    },
+    {
+      "event": "tool_start",
+      "tool": "get_data_overview",
+      "label": "Summarising the data (no patient rows are shared)"
+    },
+    {
+      "event": "tool_done",
+      "tool": "get_data_overview",
+      "label": "Summarising the data (no patient rows are shared)",
+      "summary": "Summarised 3,000 rows and 16 columns on this computer. The assistant received column statistics only, no patient rows."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let me start by understanding what the user is asking for. They want a 30-day readmission risk score for primary total hip and knee replacements, specifically using data available in the pre-op clinic. The CPT codes mentioned are 27130 (hip) and 27447 (knee). \n\nFirst, I need to check the data overview provided. The dataset has 3000 rows and 16 columns. The relevant outcome here is 'readmission_30d', which is a binary variable with 339 events (11.3% rate). The user wants to predict this outcome using variables available at the pre-op visit. \n\nLooking at the columns, I need to identify predictors that are known at the pre-op stage. The 'pre_procedure' time point is the prediction time. Variables like age, sex, BMI, diabetes, smoker, ASA class, creatinine, albumin, and hemoglobin are potential predictors. However, some of these have missing values: albumin (39.93% missing) and hemoglobin (4.67% missing). \n\nNext, I should screen the columns to check if any of them inadvertently reveal the outcome. Using the screen_columns function on 'readmission_30d' would help identify if any predictors are too strongly associated, which could indicate data leakage. But the user's main concern is selecting predictors known at pre-op, so even if some variables are strong predictors, they need to be available at that time.\n\nThe plan needs to include cohort filters for the specified CPT codes (27130 and 27447) and exclude others like 27125 and 27446. The outcome is 'readmission_30d'. Predictors should be selected based on availability at pre-op. Missing data handling for albumin and hemoglobin needs to be addressed\u2014imputation or including missing indicators.\n\nThe model should be LogisticRegression as the reference, possibly with another model like RandomForest for comparison. The split method would be stratified with a 70/15/15 ratio. The threshold method could be Youden's. \n\nPotential issues: High missingness in albumin might require imputation. The user might need to decide whether to include it. Also, the test set size is 15% of 3000, which is 450, but with 339 events, the test set might have around 50-60 events, which is a bit small but manageable. \n\nDecisions to present: Handling missing data for albumin (impute, impute with indicator, or exclude), choice of additional models, and cohort filtering. The recommended approach would be to impute with indicator for albumin, use LogisticRegression and RandomForest, and apply the specified CPT filters."
+    },
+    {
+      "event": "tool_start",
+      "tool": "screen_columns",
+      "label": "Screening columns for leaks, on this computer"
+    },
+    {
+      "event": "tool_done",
+      "tool": "screen_columns",
+      "label": "Screening columns for leaks, on this computer",
+      "summary": "Scored 15 columns against readmission_30d on this computer; the assistant received one score per column. Nothing flagged."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's start by understanding the user's request. They want a 30-day readmission risk score for primary total hip and knee replacements (CPT 27130 and 27447) to be used in the pre-op clinic. So the prediction time is \"pre_procedure\". The outcome is \"readmission_30d\".\n\nFirst, I need to check the data overview. The dataset has 3000 rows and 16 columns. The CPT codes 27130 and 27447 are the primary procedures of interest. The \"readmission_30d\" column is the binary outcome with 339 events (11.3% rate). \n\nNext, the screen_columns function was run on \"readmission_30d\". The results show that \"length_of_stay\" has the highest AUROC (0.765), but since we're predicting pre-op, this isn't available at that time. Other columns like age, ASA class, BMI, diabetes, smoker, etc., are available pre-op. Columns like \"albumin\" and \"hemoglobin\" have missing values but are pre-op measurable.\n\nNow, I need to propose a plan. The key is selecting predictors available at pre-op. The user wants to include only information from the pre-op clinic. So, \"length_of_stay\" is out. The predictors would be age, sex, BMI, diabetes, smoker, ASA class, joint type (hip/knee), creatinine, albumin, hemoglobin. \n\nMissing data: \"albumin\" has 39.93% missing, \"hemoglobin\" 4.67%. For these, the options are to impute or include missing as a flag. Given the high missingness in albumin, impute_indicator might be better to capture the missingness pattern. \n\nCohort filters: Focus on CPT 27130 and 27447. The data has 1490 (27447) and 1231 (27130) cases. Need to filter the cohort to include only these two CPT codes. \n\nModels: Start with LogisticRegression as the reference, maybe add a few others like RandomForest or GradientBoosting for comparison. \n\nDecisions for the user: \n1. How to handle missing values in albumin and hemoglobin. \n2. Whether to include creatinine, which wasn't flagged but is a pre-op measure. \n3. Whether to narrow the cohort to only CPT 27130 and 27447. \n\nRecommended options: \n- For missing data, use impute_indicator for albumin and impute for hemoglobin. \n- Include creatinine as it's a pre-op measure. \n- Filter the cohort to the specified CPT codes. \n\nThe plan should outline these choices and get user approval before proceeding."
+    },
+    {
+      "event": "done"
+    },
+    {
+      "event": "user",
+      "text": "Please go ahead and propose a plan using your best judgment. I'll review it on screen."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's see. The user wants a 30-day readmission risk score for primary total hip and knee replacements, using data available in the pre-op clinic. The data overview shows that 'readmission_30d' is the outcome. The screen_columns results don't flag any columns as giving away the outcome.\n\nFirst, I need to define the cohort. The CPT codes 27130 (hip) and 27447 (knee) are the primary procedures, so I should filter on those. The 'cpt_code' column has those values, so a cohort filter with 'in' for those codes makes sense. That will narrow the cohort to the correct procedures.\n\nNext, predictors available at pre-op. Age, sex, BMI, diabetes, smoker, ASA class, and maybe lab values like albumin and hemoglobin are available pre-op. 'Length_of_stay' is post-op, so it can't be used. 'Years_followup' and 'revision_status' are also post-op. So I'll include the pre-op available ones.\n\nMissing data: 'albumin' has 39.9% missing, which is a lot. The screen_columns shows that when missing, the outcome rate is slightly higher (0.1219 vs 0.1071). So maybe impute it with median and include a missing indicator. 'hemoglobin' has 4.67% missing, which is manageable with imputation. The plan should specify handling these.\n\nModels: The user didn't specify, so default to LogisticRegression as reference, plus maybe RandomForest for comparison. Decisions could include trying different models and handling missing data in albumin.\n\nThreshold method: Youden is the default, so use that. Split method stratified 70/15/15. The plan needs to outline these choices and let the user decide on models and missing data handling. Also, check if narrowing the cohort to the specific CPT codes is necessary, which it is here since the original data includes other codes.\n\nPutting it all together: the plan includes cohort filters for CPT codes, selected predictors with available_at set to pre_procedure, missing data handling for albumin, models, and split method. The decisions offer options for models and missing data approach, recommending LogisticRegression and impute_indicator for albumin."
+    },
+    {
+      "event": "tool_start",
+      "tool": "propose_plan",
+      "label": "Checking the plan"
+    },
+    {
+      "event": "tool_error",
+      "tool": "propose_plan",
+      "text": "The plan has problems. Fix them and propose it again:\n- Decision 'model_choice' needs 2 to 4 options.\n- Decision 'model_choice': every option needs its own id.\n- Decision 'model_choice': recommended must be one of the option ids.\n- Decision 'model_choice': option '' needs a label.\n- Decision 'missing_data': every option needs its own id.\n- Decision 'missing_data': recommended must be one of the option ids.\n- Decision 'missing_data': option '' needs a label.\n- Decision 'missing_data': option '' needs a label.\n- Decision 'missing_data': option '' needs a label."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let me try to figure out how to fix the errors in the propose_plan function. The user wants a 30-day readmission risk score for primary total hips and knees using pre-op clinic data. \n\nFirst, the original plan had issues with the decisions. The 'model_choice' decision didn't have proper options with unique IDs, labels, and the recommended option wasn't correctly set. Similarly, the 'missing_data' decision had similar issues with IDs and labels.\n\nFor the model choice, I need to create three options, each with an ID, label, and edits. The options are comparing LogisticRegression with RandomForest, GradientBoosting, and SVM. Each option should have a unique ID like \"model_rf\", \"model_gb\", \"model_svm\". The recommended option should be one of these IDs, probably \"model_rf\" as RandomForest is a common choice.\n\nFor the missing data on albumin, the options are impute_indicator, impute, and include. Each needs an ID like \"missing_indicator\", \"missing_impute\", \"missing_include\". The recommended option is \"missing_indicator\" as it adds a missing flag, which is often better for model performance.\n\nI also need to ensure that each decision's options have the correct structure with \"id\", \"label\", and \"edits\". The labels should describe each option clearly. The recommended field in each decision must reference one of the option IDs.\n\nLet me restructure the decisions accordingly. Also, check that all required fields are present and that there are no empty strings or missing IDs. Once that's done, call propose_plan again with the corrected structure."
+    },
+    {
+      "event": "tool_start",
+      "tool": "propose_plan",
+      "label": "Checking the plan"
+    },
+    {
+      "event": "tool_done",
+      "tool": "propose_plan",
+      "label": "Checking the plan"
+    },
+    {
+      "event": "note",
+      "text": "Okay, let me go through this step by step. The user wants a 30-day readmission risk score for primary total hip and knee replacements using pre-op clinic data. \n\nFirst, I called get_data_overview to check the dataset. The data includes CPT codes for hips and knees, along with other variables like age, BMI, and lab results. The outcome column is readmission_30d. \n\nNext, I used screen_columns to ensure none of the predictors give away the outcome. The results showed that length_of_stay had the highest AUROC, but since the prediction is made pre-op, length_of_stay isn't available. So I focused on variables known at pre-op, like age, BMI, diabetes, and lab results.\n\nIn proposing the plan, I included predictors available at pre-procedure time. Albumin had high missingness, so I suggested imputing with the median and adding a missing indicator. For models, I chose LogisticRegression as the baseline and added RandomForest as a comparison. \n\nThe initial propose_plan had errors with decision options and IDs, so I fixed the structure to have proper IDs and labels for each option. Now the plan is approved and ready to run. The next steps are to execute the plan, check stability, and evaluate on the test set."
+    },
+    {
+      "event": "assistant",
+      "text": "The plan focuses on predicting 30-day readmission risk for primary total hip (CPT 27130) and knee (CPT 27447) replacements using data available in the pre-op clinic. It includes predictors like age, BMI, diabetes, and pre-op lab results (albumin, hemoglobin). Missing albumin values (40% missing) will be handled by imputing the median and adding a missingness flag. You need to decide:  \n1. Whether to proceed with **RandomForest** as the comparison model (recommended) or choose **GradientBoosting** or **SVM**.  \n2. If the approach to albumin missingness (impute + missing flag) is acceptable.  \n\nThe final cohort includes 2,721 patients (9.7% readmissions). The plan uses a stratified 70/15/15 split and evaluates models using AUROC and calibration."
+    },
+    {
+      "event": "done"
+    },
+    {
+      "event": "user",
+      "text": "Approved plan P1819be. Run it.",
+      "approval": "P1819be"
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's go through this step by step. The user has approved the plan P1819be, so the next step is to execute it. The plan involves predicting 30-day readmission risk for hip and knee replacements using pre-op data. The models chosen are Logistic Regression and RandomForest. \n\nFirst, I need to call the run_plan function with the plan_id P1819be. This will start the process of training and validating the models. After running, I should check the stability of the models using check_stability, which will retrain them on different splits to see if the performance is consistent. Then, evaluate_on_test will be used to get the final test results. \n\nI should make sure each function is called in the correct order. The user mentioned they approved the plan, so there's no need to ask for further decisions here. The output from each step will provide the necessary data to summarize the results later."
+    },
+    {
+      "event": "tool_start",
+      "tool": "run_plan",
+      "label": "Running the approved plan"
+    },
+    {
+      "event": "tool_done",
+      "tool": "run_plan",
+      "label": "Running the approved plan",
+      "summary": "Trained 2 model(s) on 1,904 patients."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's see. The user has approved the plan and it's locked. Now I need to run it. The tool response shows the validation results for both LogisticRegression and RandomForest models. The next step is to check the stability of the models. The user probably wants to ensure that the models are reliable and not overfitting. \n\nFirst, I should call check_stability on the plan ID. The default model is LogisticRegression, which had better AUROC in validation. Then, after stability check, evaluate_on_test to get the final test results. \n\nWait, the user's last message says they approved the plan and it's locked, so I need to proceed with running the plan. The tool response after run_plan shows validation metrics. The assistant's job is to then check stability and evaluate on test.\n\nSo first, call check_stability with the plan_id and the model (probably LogisticRegression as it's the reference). Then, once that's done, call evaluate_on_test. Then summarize the results.\n\nBut the user hasn't explicitly asked for stability or test evaluation yet. The assistant's role is to automatically proceed with these steps after the plan is approved. So in the next steps, I should first check stability, then evaluate on test, then provide the summary.\n\nNow, looking at the tool responses, after running the plan, the validation results are there. The next logical step is to check the stability of the LogisticRegression model since it's the primary model. Then move to test evaluation."
+    },
+    {
+      "event": "tool_start",
+      "tool": "check_stability",
+      "label": "Checking stability across splits"
+    },
+    {
+      "event": "tool_done",
+      "tool": "check_stability",
+      "label": "Checking stability across splits",
+      "summary": "Retrained LogisticRegression on 20 random splits."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's see. The user wants me to evaluate the plan they approved. They've already run the plan and checked the stability. Now the next step is to evaluate on the test set. The previous steps showed that the LogisticRegression model had a good AUROC on validation, but the stability check warned that the AUROC varied a lot between splits. The RandomForest model had a lower AUROC and a more moderate calibration slope.\n\nFirst, I need to call evaluate_on_test with the plan_id. Once that's done, I can get the test results. The user's final report should include both models' test performance, highlight the AUROC and calibration, mention the stability issue, and note the test set size. Also, since the test set is only 409 patients, the confidence intervals might be wide. I should make sure to present the test results clearly, compare the two models, and advise against using the model in practice without external validation. Let me check if there are any other considerations. The missing data in albumin was handled with impute_indicator, which the tool warned about, so I should mention that as a potential limitation. Alright, let's proceed with the evaluation."
+    },
+    {
+      "event": "tool_start",
+      "tool": "evaluate_on_test",
+      "label": "Scoring on the test set"
+    },
+    {
+      "event": "tool_done",
+      "tool": "evaluate_on_test",
+      "label": "Scoring on the test set",
+      "summary": "Scored 2 model(s) on 409 test patients."
+    },
+    {
+      "event": "note",
+      "text": "Okay, let's break down what's happening here. The user wanted a 30-day readmission risk score for primary total hip and knee replacements using pre-op clinic data. They provided a dataset with 3000 patients, and the target outcome is 'readmission_30d'. \n\nFirst, I called get_data_overview to understand the dataset. The outcome column is binary with a 11.3% event rate. The screen_columns function showed that 'length_of_stay' had the highest AUROC of 0.765, but since the prediction is made pre-op, I can't use post-op variables like 'length_of_stay'. \n\nNext, I proposed a plan with LogisticRegression and RandomForest models, considering predictors available at pre-op. The user approved the plan, so I ran it. The validation results looked decent, but the stability check showed high variability in AUROC, which is a red flag. \n\nAfter running evaluate_on_test, the test set results were lower than validation, especially for RandomForest. The LogisticRegression model had a test AUROC of 0.66, which is moderate. Calibration slopes were near 1, indicating good calibration, but the wide confidence intervals suggest uncertainty.\n\nI need to present these results clearly, highlighting both strengths and limitations. The user might need to consider the model's reliability given the variability and the moderate performance. Also, the missing data in 'albumin' was handled with imputation and a flag, which is appropriate but should be noted."
+    },
+    {
+      "event": "assistant",
+      "text": "The logistic regression model achieved a **test AUROC of 0.66 (95% CI 0.58\u20130.75)** for 30-day readmission prediction, with a **calibration slope of 0.82 (CI 0.38\u20131.26)**, suggesting reasonable but not perfect calibration. The random forest model performed weaker (**AUROC 0.61, CI 0.51\u20130.71**) and was poorly calibrated (**slope 0.45, CI 0.08\u20130.82**).  \n\nKey limitations:  \n- **Wide confidence intervals** due to the small test set (409 patients, 39 readmissions).  \n- **AUROC variability** across splits (logistic regression\u2019s validation AUROC ranged from 0.61 to 0.81 in stability checks).  \n- **Missing albumin** (40% missing) may introduce bias despite the imputation + flag approach.  \n\nThe logistic regression model could be a starting point for research but needs **external validation** before clinical use. Would you like to refine the plan (e.g., try different models, handle missing data differently)?"
+    },
+    {
+      "event": "done"
+    }
+  ]
+}
