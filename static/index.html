@@ -360,6 +360,10 @@
   .decision .why{font-size:12px;color:var(--muted);margin:2px 0 4px}
   .decision label{font-weight:400;color:var(--ink);font-size:13px;display:flex;gap:7px;align-items:flex-start;margin:4px 0;cursor:pointer}
   .decision input{margin-top:3px}
+  .model-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px}
+  .model-bar label{font-size:13px;margin:0}
+  .model-bar select{max-width:320px}
+  .model-bar #agentModelNote{flex:1;min-width:200px}
   .chat-input{display:flex;gap:10px;margin-top:12px;align-items:flex-end}
   .chat-input textarea{font-family:inherit;font-size:14px;min-height:46px;resize:vertical}
   .chat-imgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:10px}
@@ -573,6 +577,11 @@
       <h2>Assistant</h2>
       <p class="lead">Describe what you want to predict. The assistant looks at summaries of your data,
         proposes an analysis plan for you to approve, then runs it with ClinTAB-ML's own tools.</p>
+      <div id="agentModelBar" class="panel model-bar" style="display:none">
+        <label for="agentModel"><b>Model</b></label>
+        <select id="agentModel"></select>
+        <span class="small muted" id="agentModelNote"></span>
+      </div>
       <div id="agentOff" class="panel" style="display:none"></div>
       <div id="agentMain" style="display:none">
         <div class="panel">

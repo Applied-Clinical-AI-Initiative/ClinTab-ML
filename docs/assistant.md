@@ -97,15 +97,26 @@ Using the assistant sends your messages and the data summaries described above t
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CLINTAB_AGENT_MODEL` | `claude-haiku-5-5` | Claude model. `claude-sonnet-5-5` or `claude-opus-5-5` cost more and plan more carefully |
+| `CLINTAB_AGENT_MODEL` | `claude-haiku-5-5` | The model at start: a Claude model, `ollama:<model>`, or `scripted:ollama:<model>`. A model picked on the Assistant tab replaces it |
 | `CLINTAB_AGENT_EFFORT` | `medium` | How much the model thinks: `low`, `medium`, `high`, `xhigh` or `max` |
 | `CLINTAB_AGENT` | on | `off` hides the assistant |
+
+### Picking the model
+
+The **Model** menu at the top of the Assistant tab switches the assistant to another model without restarting the app. It lists:
+
+- **Claude Haiku, Sonnet and Opus 5.5.** They send summaries to Anthropic and need the API key. Without a key they show as not available.
+- **Every model Ollama has downloaded on this computer.** Each is listed in scripted mode, where the app runs fixed steps and the model only writes the plan and the replies (see `paper/agent_study/README.md`). A model Ollama says can call tools is also listed in tool mode, where it decides which tools to call.
+
+The conversation carries on with the new model. Each tool call and plan records which model made it, and in which mode, so the analysis log shows who proposed what. The pick is saved in `runtime/agent_model.json` and used again at the next start. You can't switch while the assistant is working.
+
+In scripted mode, each message you send starts the steps again from the data overview, so use it to get a plan and run it. Questions about the results need a model in tool mode.
 
 On Sonnet and Opus, if Claude declines a request, the API retries it on its recommended fallback model (`fallbacks: "default"`). Haiku has no fallback, so a declined request shows an error on the page.
 
 ### Running the assistant on this computer
 
-Set `CLINTAB_AGENT_MODEL=ollama:<model>` to use a model running in [Ollama](https://ollama.com) instead of Claude, for example `ollama:qwen3:8b` or `ollama:gemma4:e4b`. Nothing leaves the computer and no API key is needed. The model has to support tool calls, and small models make more mistakes: the plan checks and your approval still apply, so a weak model shows up as rejected plans and refused calls, not as a quietly wrong analysis. `paper/agent_study/` compares models on the same tasks.
+Pick a local model in the Model menu, or set `CLINTAB_AGENT_MODEL=ollama:<model>`, to use a model running in [Ollama](https://ollama.com) instead of Claude, for example `ollama:qwen3:8b` or `ollama:gemma4:e4b`. Nothing leaves the computer and no API key is needed. In tool mode the model has to support tool calls; in scripted mode (`scripted:ollama:<model>`) any model works. Small models make more mistakes: the plan checks and your approval still apply, so a weak model shows up as rejected plans and refused calls, not as a quietly wrong analysis. `paper/agent_study/` compares models on the same tasks.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -145,6 +156,7 @@ The web app has to be running from the same folder, because plans proposed over 
 | `clintab/plan.py` | The plan format, the checks, decisions and locking |
 | `clintab/dictionary.py` | Reading a data dictionary, and turning predictor groups into columns |
 | `clintab/agent_tools.py` | The tools, which return summaries for the assistant and plots and tables for the page |
-| `clintab/agent.py` | The Claude tool-use loop, and the conversation saved in the session folder |
-| `agent_routes.py` | The Assistant tab's endpoints |
+| `clintab/agent.py` | The tool-use loop, the model menu's choices, and the conversation saved in the session folder |
+| `clintab/scripted.py` | Scripted mode: fixed steps, the model only writes |
+| `agent_routes.py` | The Assistant tab's endpoints, including the model menu |
 | `clintab_mcp.py` | The MCP server |

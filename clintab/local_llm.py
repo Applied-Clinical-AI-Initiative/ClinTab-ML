@@ -86,6 +86,22 @@ def installed_models(timeout=2):
     return [m.get("name") for m in out.get("models") or []]
 
 
+def available(timeout=5):
+    """The downloaded models as [{"name", "tools"}]; tools is whether Ollama
+    says the model can call tools. Raises LocalModelError if Ollama can't be
+    reached. Embedding-only models are left out."""
+    out = []
+    for name in sorted(installed_models(timeout=timeout)):
+        try:
+            caps = _request("/api/show", {"model": name}, timeout=timeout).get("capabilities")
+        except LocalModelError:
+            caps = None
+        if caps is not None and "completion" not in caps:
+            continue
+        out.append({"name": name, "tools": "tools" in (caps or [])})
+    return out
+
+
 def check(model):
     """None if the model is ready, else why not (a plain sentence)."""
     name = model_name(model)

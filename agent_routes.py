@@ -4,6 +4,8 @@ clintab/agent.py, its tools are clintab/agent_tools.py and the plan rules are
 clintab/plan.py; this file only does HTTP.
 
   GET  /api/agent/status    whether the assistant can run here, and why not
+  GET  /api/agent/models    the models the picker offers (Claude, and Ollama's local ones)
+  POST /api/agent/model     {model}; switch the assistant to that model
   GET  /api/agent/history   the saved conversation and the dataset's plans (?since=N for new events)
   GET  /api/agent/calls     every tool call made on this dataset, with arguments and results
   GET  /api/agent/plan-results   the latest run plan's results, for the training and testing tabs
@@ -20,6 +22,7 @@ from flask import Blueprint, Response, jsonify, request, session
 from clintab import agent
 from clintab import agent_tools as tools_mod
 from clintab import plan as plan_mod
+from clintab import scripted
 from clintab import store
 from clintab import workflow
 
@@ -40,6 +43,22 @@ def _sse(obj):
 @agent_bp.route("/api/agent/status")
 def agent_status():
     return jsonify({**agent.status(), "has_data": _sid() is not None})
+
+
+@agent_bp.route("/api/agent/models")
+def agent_models():
+    return jsonify(agent.choices())
+
+
+@agent_bp.route("/api/agent/model", methods=["POST"])
+def agent_model():
+    """Switch the assistant to another model. Refused while a turn runs."""
+    body = request.get_json(silent=True) or {}
+    try:
+        st = agent.use_model(body.get("model"))
+    except tools_mod.ToolError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({**st, "has_data": _sid() is not None})
 
 
 @agent_bp.route("/api/agent/history")
@@ -92,10 +111,18 @@ def agent_turn():
     body = request.get_json(silent=True) or {}
     text = body.get("text")
     approved = body.get("approved_plan_id")
+    if agent.MODE == "scripted" and not approved and not str(text or "").strip():
+        return jsonify({"error": "Type a message first."}), 400
     q = queue.Queue()
 
     def work():
-        agent.run_turn(sid, q.put, text=text, approved_plan_id=approved)
+        # scripted mode: code runs the steps and the model only writes
+        if agent.MODE == "scripted" and approved:
+            scripted.run(sid, approved, q.put)
+        elif agent.MODE == "scripted":
+            scripted.propose(sid, text, q.put)
+        else:
+            agent.run_turn(sid, q.put, text=text, approved_plan_id=approved)
 
     threading.Thread(target=work, daemon=True).start()
 

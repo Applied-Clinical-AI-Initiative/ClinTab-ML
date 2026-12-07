@@ -2347,10 +2347,46 @@ function mdLite(text) {
 
 const fromMcp = (rec) => ((rec || {}).proposed_by || {}).via === "MCP server";
 
+// the model picker: Claude models, and the models Ollama has on this computer
+// (each in scripted mode, and in tool mode when it can call tools)
+function renderModelPicker(m, st) {
+  const bar = $("agentModelBar"), sel = $("agentModel");
+  const models = (m && m.models) || [];
+  if (st.turned_off || !models.length) { bar.style.display = "none"; return; }
+  bar.style.display = "flex";
+  sel.innerHTML = "";
+  [["Claude (sends summaries to Anthropic)", x => !x.local],
+   ["On this computer (Ollama)", x => x.local]].forEach(([label, keep]) => {
+    const items = models.filter(keep);
+    if (!items.length) return;
+    const g = el("optgroup", { label });
+    items.forEach(x => g.appendChild(el("option", {
+      value: x.id, textContent: x.label + (x.ready ? "" : " (not available)"),
+      disabled: !x.ready && x.id !== m.current, title: x.why || x.note })));
+    sel.appendChild(g);
+  });
+  sel.value = m.current;
+  const cur = models.find(x => x.id === m.current);
+  $("agentModelNote").textContent = [cur ? cur.note : "",
+    m.ollama ? `No local models listed: ${m.ollama}` : ""].filter(Boolean).join(" ");
+}
+
+$("agentModel").addEventListener("change", async (e) => {
+  const sel = e.target, want = sel.value;
+  sel.disabled = true;
+  const r = await jpost("/api/agent/model", { model: want });
+  sel.disabled = false;
+  if (r.error) toast(r.error, "err");
+  else toast(`The assistant now uses ${want}.`, "ok");
+  initAssistant();
+});
+
 async function initAssistant() {
-  const [st, d] = await Promise.all([jget("/api/agent/status"), jget("/api/agent/history")]);
+  const [st, d, m] = await Promise.all([jget("/api/agent/status"), jget("/api/agent/history"),
+                                        jget("/api/agent/models")]);
   const off = $("agentOff"), main = $("agentMain");
   AGENT.enabled = !!st.enabled;
+  renderModelPicker(m, st);
   const plans = d.plans || [];
   // without the in-app assistant the tab still shows plans from an outside
   // assistant (mcp server), so a person can approve them here
@@ -2390,6 +2426,7 @@ function setAgentBusy(on) {
   AGENT.busy = on;
   const off = !AGENT.enabled;
   $("chatSend").disabled = on || off; $("chatText").disabled = on || off; $("chatReset").disabled = on || off;
+  $("agentModel").disabled = on;
   $("chatSend").textContent = on ? "Working…" : "Send";
 }
 

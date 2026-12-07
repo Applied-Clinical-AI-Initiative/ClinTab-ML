@@ -11,7 +11,9 @@ runs ClinTAB-ML's own code.
 Needs the anthropic package and a Claude API credential (ANTHROPIC_API_KEY or
 another one the SDK finds). Without them status() says why and the rest of the
 app works as before. Settings: CLINTAB_AGENT_MODEL (default claude-haiku-5-5),
-CLINTAB_AGENT_EFFORT (default medium), CLINTAB_AGENT=off to hide it.
+CLINTAB_AGENT_EFFORT (default medium), CLINTAB_AGENT=off to hide it. The
+Assistant tab's model menu switches models while the app runs (choices,
+use_model) and the pick is kept for the next start (load_choice).
 """
 import importlib.util
 import json
@@ -28,28 +30,65 @@ from clintab import plan as plan_mod
 from clintab import store
 from clintab import workflow
 
-MODEL = os.environ.get("CLINTAB_AGENT_MODEL", "claude-haiku-5-5")
 EFFORT = os.environ.get("CLINTAB_AGENT_EFFORT", "medium")
 MAX_TOKENS = 16000
 MAX_STEPS = 30
-# Haiku has no server-side fallback and no "updates" thinking display, so it
-# gets summarized thinking instead. On the larger models, server-side fallback
-# re-runs a declined request on Anthropic's recommended model, and display
-# "updates" returns the short notes written between tool calls.
-_HAIKU = MODEL.startswith("claude-haiku")
-BETAS = [] if _HAIKU else ["server-side-fallback-2026-07-01",
-                           "thinking-display-updates-2026-08-18"]
-_EXTRA = {} if _HAIKU else {"fallbacks": "default"}
-THINKING = {"type": "adaptive", "display": "summarized" if _HAIKU else "updates"}
-# CLINTAB_AGENT_MODEL=ollama:<model> runs the assistant on this computer (local_llm.py)
-LOCAL = local_llm.is_local(MODEL)
-ACTOR = {"kind": "assistant", "via": "in-app assistant", "model": MODEL}
-PRIVACY = ("The assistant sends your messages and summaries of the data (column names, "
-           "missing rates, summary statistics, model results) to Claude. It never sends "
-           "patient rows, and counts under 5 are hidden.")
-if LOCAL:
-    PRIVACY = ("The assistant runs on this computer through Ollama, so nothing is sent "
-               "outside it. It still sees only summaries of the data, never patient rows.")
+# The models the Assistant tab offers besides the local ones Ollama has:
+# (id, name, a few words for the picker)
+CLAUDE_MODELS = (
+    ("claude-haiku-5-5", "Claude Haiku 5.5", "fast and cheapest"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5", "stronger, mid-priced"),
+    ("claude-opus-5-5", "Claude Opus 5.5", "strongest, most expensive"),
+)
+# "scripted:" in front of a local model runs it in scripted mode (scripted.py)
+SCRIPTED = "scripted:"
+# the model picked on the Assistant tab, kept in the runtime folder for the next start
+CHOICE_FILE = "agent_model.json"
+PRIVACY_CLAUDE = ("The assistant sends your messages and summaries of the data (column names, "
+                  "missing rates, summary statistics, model results) to Claude. It never sends "
+                  "patient rows, and counts under 5 are hidden.")
+PRIVACY_LOCAL = ("The assistant runs on this computer through Ollama, so nothing is sent "
+                 "outside it. It still sees only summaries of the data, never patient rows.")
+
+
+def parse_choice(choice):
+    """A model choice as (mode, model): "scripted:ollama:gemma3:27b" is
+    ("scripted", "ollama:gemma3:27b"); anything else is ("tools", choice)."""
+    choice = str(choice or "").strip()
+    if choice.startswith(SCRIPTED):
+        return "scripted", choice[len(SCRIPTED):]
+    return "tools", choice
+
+
+def _configure(choice):
+    """Point the assistant at a model. Everything that depends on the model
+    is set here, together, and read when a turn runs.
+      CHOICE   what was picked ("scripted:ollama:gemma3:27b")
+      MODE     "tools" (the model calls the tools) or "scripted" (scripted.py)
+      MODEL    the model itself ("ollama:gemma3:27b", "claude-haiku-5-5")
+    Haiku has no server-side fallback and no "updates" thinking display, so
+    it gets summarized thinking instead. On the larger Claude models,
+    server-side fallback re-runs a declined request on Anthropic's
+    recommended model, and display "updates" returns the short notes written
+    between tool calls."""
+    global CHOICE, MODE, MODEL, LOCAL, ACTOR, PRIVACY, _HAIKU, BETAS, _EXTRA, THINKING
+    CHOICE = str(choice).strip()
+    MODE, MODEL = parse_choice(CHOICE)
+    LOCAL = local_llm.is_local(MODEL)
+    _HAIKU = MODEL.startswith("claude-haiku")
+    BETAS = [] if _HAIKU else ["server-side-fallback-2026-07-01",
+                               "thinking-display-updates-2026-08-18"]
+    _EXTRA = {} if _HAIKU else {"fallbacks": "default"}
+    THINKING = {"type": "adaptive", "display": "summarized" if _HAIKU else "updates"}
+    ACTOR = {"kind": "assistant", "via": "in-app assistant", "model": MODEL}
+    if MODE == "scripted":
+        ACTOR["mode"] = "scripted"
+    PRIVACY = PRIVACY_LOCAL if LOCAL else PRIVACY_CLAUDE
+
+
+# CLINTAB_AGENT_MODEL=ollama:<model> runs the assistant on this computer
+# (local_llm.py); a model picked on the Assistant tab replaces it (load_choice)
+_configure(os.environ.get("CLINTAB_AGENT_MODEL", "claude-haiku-5-5"))
 
 SYSTEM_PROMPT = """You are the analysis assistant inside ClinTAB-ML, a local app for building and checking clinical prediction models on tabular data. The people you help are clinicians and researchers; many are not statisticians. Write plainly and briefly: lead with the answer, use everyday words, and explain a statistical term the first time you use it.
 
@@ -239,24 +278,104 @@ def _has_credentials():
     return os.path.isdir(os.path.join(os.path.expanduser("~"), ".config", "anthropic"))
 
 
+def _turned_off():
+    return os.environ.get("CLINTAB_AGENT", "").strip().lower() in ("0", "off", "false", "no")
+
+
+def _claude_problem():
+    """None if the Claude models can run here, else why not."""
+    if importlib.util.find_spec("anthropic") is None:
+        return ("The assistant needs the anthropic package. Run "
+                "pip install -r requirements-agent.txt, then restart the app.")
+    if not _has_credentials():
+        return ("No Claude API key found. Set ANTHROPIC_API_KEY in the terminal that "
+                "starts the app (or run ant auth login), then restart it.")
+    return None
+
+
 def status():
-    """{"enabled": bool, "reason": why not, "model", "privacy"}."""
-    base = {"model": MODEL, "effort": EFFORT, "privacy": PRIVACY}
-    if os.environ.get("CLINTAB_AGENT", "").strip().lower() in ("0", "off", "false", "no"):
+    """{"enabled": bool, "reason": why not, "model", "choice", "mode", "privacy"}."""
+    base = {"model": MODEL, "choice": CHOICE, "mode": MODE, "effort": EFFORT,
+            "privacy": PRIVACY, "turned_off": _turned_off()}
+    if _turned_off():
         return {**base, "enabled": False,
                 "reason": "The assistant is turned off (CLINTAB_AGENT=off)."}
-    if LOCAL:
-        why = local_llm.check(MODEL)
-        return {**base, "enabled": why is None, "reason": why}
-    if importlib.util.find_spec("anthropic") is None:
+    if MODE == "scripted" and not LOCAL:
         return {**base, "enabled": False,
-                "reason": ("The assistant needs the anthropic package. Run "
-                           "pip install -r requirements-agent.txt, then restart the app.")}
-    if not _has_credentials():
-        return {**base, "enabled": False,
-                "reason": ("No Claude API key found. Set ANTHROPIC_API_KEY in the terminal that "
-                           "starts the app (or run ant auth login), then restart it.")}
-    return {**base, "enabled": True, "reason": None}
+                "reason": "Scripted mode needs a model on this computer (scripted:ollama:<model>)."}
+    why = local_llm.check(MODEL) if LOCAL else _claude_problem()
+    return {**base, "enabled": why is None, "reason": why}
+
+
+def choices():
+    """What the Assistant tab's model picker offers:
+    {"current": CHOICE, "models": [{id, label, note, local, mode, ready, why}],
+     "ollama": why no local models are listed, or None}.
+    Each local model is offered in scripted mode, and also in tool mode
+    when Ollama says it can call tools."""
+    claude_why = _claude_problem()
+    models = [{"id": mid, "label": label, "note": f"Claude: {note}.", "local": False,
+               "mode": "tools", "ready": claude_why is None, "why": claude_why}
+              for mid, label, note in CLAUDE_MODELS]
+    ollama_why = None
+    try:
+        for m in local_llm.available():
+            name = m["name"]
+            if m["tools"]:
+                models.append({"id": local_llm.PREFIX + name, "label": name,
+                               "note": "On this computer. The model decides which tools to call.",
+                               "local": True, "mode": "tools", "ready": True, "why": None})
+            models.append({"id": SCRIPTED + local_llm.PREFIX + name, "label": f"{name}, scripted",
+                           "note": ("On this computer. The app runs fixed steps and the model "
+                                    "only writes the plan and the replies, so each message "
+                                    "starts the steps again."
+                                    + ("" if m["tools"] else " This model can't call tools, "
+                                       "so it runs only this way.")),
+                           "local": True, "mode": "scripted", "ready": True, "why": None})
+    except local_llm.LocalModelError as e:
+        ollama_why = str(e)
+    if CHOICE not in {m["id"] for m in models}:
+        # set by CLINTAB_AGENT_MODEL, or a local model that has since been removed
+        st = status()
+        models.insert(0, {"id": CHOICE, "label": CHOICE, "note": "Set when the app started.",
+                          "local": LOCAL, "mode": MODE, "ready": st["enabled"],
+                          "why": st["reason"]})
+    return {"current": CHOICE, "models": models, "ollama": ollama_why}
+
+
+def use_model(choice):
+    """Switch the assistant to a model the picker offers, and remember it for
+    the next start. The conversation carries on with the new model; each
+    tool call and plan records which model made it. Raises ToolError."""
+    choice = str(choice or "").strip()
+    if _turned_off():
+        raise tools_mod.ToolError("The assistant is turned off (CLINTAB_AGENT=off).")
+    offered = {m["id"]: m for m in choices()["models"]}
+    if choice not in offered:
+        raise tools_mod.ToolError(f"{choice or 'That'} isn't one of the models on offer here.")
+    if not offered[choice]["ready"]:
+        raise tools_mod.ToolError(offered[choice]["why"] or f"{choice} can't run here.")
+    with _LOCKS_GUARD:
+        if any(lock.locked() for lock in _LOCKS.values()):
+            raise tools_mod.ToolError("The assistant is still working. Switch models when it "
+                                      "has finished.")
+        _configure(choice)
+    path = os.path.join(store.RUNTIME, CHOICE_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump({"model": CHOICE, "time": time.time()}, fh)
+    store.replace_file(path + ".tmp", path)
+    return status()
+
+
+def load_choice():
+    """Use the model last picked on the Assistant tab, if any (at app start)."""
+    try:
+        with open(os.path.join(store.RUNTIME, CHOICE_FILE), encoding="utf-8") as fh:
+            choice = str(json.load(fh).get("model") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return
+    if choice:
+        _configure(choice)
 
 
 def make_client():

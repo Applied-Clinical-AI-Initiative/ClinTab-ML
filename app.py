@@ -18,7 +18,7 @@ from flask import Flask, jsonify, request
 from flask.json.provider import DefaultJSONProvider
 from werkzeug.exceptions import HTTPException
 
-from clintab import store
+from clintab import agent, store
 from routes import bp, _sanitize
 from agent_routes import agent_bp
 
@@ -52,6 +52,7 @@ def _env_flag(name):
 
 def create_app():
     store.ensure_dirs()
+    agent.load_choice()       # the model last picked on the Assistant tab
     # sys._meipass is where a pyinstaller build unpacks static/
     here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     app = Flask(__name__, static_folder=os.path.join(here, "static"), static_url_path="/static")
