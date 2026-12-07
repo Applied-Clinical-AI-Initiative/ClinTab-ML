@@ -9,6 +9,7 @@ results_gpu/ so they stay apart from the laptop runs in results/.
     python paper/agent_study/gpu_study.py                # run the study on all of them
     python paper/agent_study/gpu_study.py --only qwen3-14b medgemma-27b --repeats 1
     python paper/agent_study/gpu_study.py --summarize    # rebuild the tables only
+    python paper/agent_study/gpu_study.py --dictionary   # the data dictionary arm, in results_gpu_dict/
 
 The context window defaults to 32768 tokens here (16384 in the app), since a
 GPU machine has the memory for it. Set CLINTAB_LOCAL_CTX to change it.
@@ -167,11 +168,14 @@ def main():
                     help="run some of the models: " + ", ".join(m["key"] for m in MODELS))
     ap.add_argument("--tasks", nargs="+", default=list(TASKS), choices=list(ALL_TASKS))
     ap.add_argument("--repeats", type=int, default=3)
-    ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument("--out", help=f"results folder (default {DEFAULT_OUT}, "
+                                  "or results_gpu_dict with --dictionary)")
+    ap.add_argument("--dictionary", action="store_true",
+                    help="give every run the demo data dictionary (a separate study arm)")
     ap.add_argument("--summarize", action="store_true", help="only rebuild the tables")
     a = ap.parse_args()
     models = pick(a.only)
-    out = os.path.abspath(a.out)
+    out = os.path.abspath(a.out or (DEFAULT_OUT + "_dict" if a.dictionary else DEFAULT_OUT))
 
     if a.list:
         show(models, gpu_memory_gb())
@@ -212,7 +216,8 @@ def main():
     print(f"Context window: {env['CLINTAB_LOCAL_CTX']} tokens. Results: {out}", flush=True)
     run = [s for m in models for s in specs(m)]
     subprocess.run([sys.executable, RUN_STUDY, "--models", *run, "--tasks", *a.tasks,
-                    "--repeats", str(a.repeats), "--out", out],
+                    "--repeats", str(a.repeats), "--out", out]
+                   + (["--dictionary"] if a.dictionary else []),
                    env=env, cwd=ROOT, check=False)
 
 

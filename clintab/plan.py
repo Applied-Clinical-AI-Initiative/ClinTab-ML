@@ -33,6 +33,7 @@ import pandas as pd
 
 from clintab import analysis_log
 from clintab import cohort as cohort_mod
+from clintab import dictionary as dictionary_mod
 from clintab import ml
 from clintab import samplesize
 from clintab import stats
@@ -145,6 +146,10 @@ def normalize(raw):
                       "available_at": _str(item.get("available_at")),
                       "reason": _str(item.get("reason"))})
     p["predictors"] = preds
+    # with a data dictionary, predictors can also be picked by group
+    groups = raw.get("predictor_groups") or []
+    groups = groups if isinstance(groups, list) else [groups]
+    p["predictor_groups"] = [_str(g) for g in groups if _str(g)]
     filters = raw.get("cohort_filters") or []
     p["cohort_filters"] = filters if isinstance(filters, list) else [filters]
     missing = raw.get("missing") or {}
@@ -411,9 +416,11 @@ def _later_time(token):
     return "follow_up"          # revision, follow-up, readmission
 
 
-def _auto_checks(p, dfc, types, items, leaks=(), request=""):
+def _auto_checks(p, dfc, types, items, leaks=(), request="", dictionary=None):
     """Checks A and B, the near-perfect predictors and the name hint:
-    (warnings, decisions). The decisions are added to the plan when it is
+    (warnings, decisions). With a data dictionary, B is replaced: a column
+    the dictionary lists has a known timing, and one it doesn't list gets a
+    question that recommends leaving it out. The decisions are added to the plan when it is
     proposed (propose), never to a final plan. Each predictor gets at most
     one question; a question the plan already has stands in for a check's
     only if its recommended option already does what the check would."""
@@ -468,6 +475,19 @@ def _auto_checks(p, dfc, types, items, leaks=(), request=""):
         c, at, reason = item["column"], item["available_at"], item["reason"]
         if at not in TIMING:
             continue
+        if dictionary is not None:
+            if c not in dictionary:
+                warnings.append(f"{c} isn't in the data dictionary, so ClinTAB-ML doesn't know "
+                                f"when it is recorded; the plan says {_label(at)}.")
+                if not dropped(c):
+                    decisions.append(_leave_out(
+                        _new_id(f"{CHECK_PREFIX}unlisted_{c}", ids), c,
+                        f"Use {c}? It isn't in the data dictionary, so ClinTAB-ML doesn't know "
+                        f"when it is recorded. The plan says it is known {_label(at)}.",
+                        "Added by ClinTAB-ML's checks. Keep it only if you know its value is "
+                        f"already recorded when the prediction is made ({pt_label})."))
+                asked.add(c)
+            continue
         if reason and _UNSURE.search(reason):
             quote = _short(reason)
             warnings.append(f"The reason given for {c} sounds unsure of what it means or when it "
@@ -502,9 +522,11 @@ def _auto_checks(p, dfc, types, items, leaks=(), request=""):
     return warnings, decisions
 
 
-def check(p, df, request=""):
+def check(p, df, request="", dictionary=None):
     """Check a normalized plan against the raw data. request: the user's own
-    words to the assistant, if any (the cohort check reads them). Returns
+    words to the assistant, if any (the cohort check reads them).
+    dictionary: the session's data dictionary (dictionary.load), if any; its
+    phase for a column replaces the plan's available_at. Returns
     {"errors": [...], "warnings": [...], "facts": {...}, "decisions": [...]};
     a plan with errors can't be proposed or approved. "decisions" are open
     questions the checks add (a cohort that keeps more than the question
@@ -595,14 +617,23 @@ def check(p, df, request=""):
             errors.append(f"{c} is a date column. Dates can't be predictors; leave it out.")
             continue
         at = item["available_at"]
+        entry = (dictionary or {}).get(c)
+        if entry:
+            if entry["kind"] in dictionary_mod.NOT_PREDICTORS:
+                errors.append(f"{c} is marked as {entry['kind'].replace('_', ' ')} in the data "
+                              "dictionary, so it can't be a predictor.")
+                continue
+            at = entry["phase"]
         if at not in TIMING:
             errors.append(f"Predictor {c}: available_at must be one of {list(TIMING)}, "
                           f"not {at!r}.")
         elif pt is not None and TIMING.index(at) > pt:
-            errors.append(f"{c} is only known {_label(at)}, after the prediction time "
-                          f"({_label(p['prediction_time'])}), so the model can't use it.")
+            errors.append(f"{c} is only known {_label(at)}"
+                          + (" (from the data dictionary)" if entry else "")
+                          + f", after the prediction time ({_label(p['prediction_time'])}), "
+                          "so the model can't use it.")
         else:
-            timed.append(item)
+            timed.append({**item, "available_at": at} if entry else item)
         cols.append(c)
 
     # missing data -----------------------------------------------------------
@@ -716,7 +747,7 @@ def check(p, df, request=""):
                  and row["value"] >= LEAK_AUROC]
 
     # what the question names, leaks, unsure timing, names that sound like follow-up
-    more_warnings, added = _auto_checks(p, dfc, types, timed, leaks, request)
+    more_warnings, added = _auto_checks(p, dfc, types, timed, leaks, request, dictionary)
     warnings.extend(more_warnings)
 
     # decisions -------------------------------------------------------------
@@ -894,7 +925,22 @@ def propose(sid, raw, actor=None, request=""):
     {"ok", "plan_id", "errors", "warnings", "facts", "record"}."""
     p = normalize(raw)
     request = str(request or "")
-    result = check(p, _raw(sid), request)
+    dic = dictionary_mod.load(sid)
+    notes = []
+    if dic is None and p["predictor_groups"]:
+        return {"ok": False, "errors": [
+            "This dataset has no data dictionary, so predictor_groups can't be used. "
+            "List the predictors one by one."], "warnings": [], "facts": {}, "decisions": []}
+    if dic is not None:
+        p, notes, group_errors = dictionary_mod.expand(p, dic)
+        if group_errors:
+            return {"ok": False, "errors": group_errors, "warnings": [], "facts": {},
+                    "decisions": []}
+    result = check(p, _raw(sid), request, dictionary=dic)
+    if notes:
+        result["facts"]["dictionary"] = notes
+        result["warnings"] = [n for n in notes if "left out" in n or "the plan said" in n] \
+            + result["warnings"]
     if result["errors"]:
         return {"ok": False, **result}
     # the checks' own open questions go on the card with the assistant's
@@ -931,7 +977,8 @@ def approve(sid, plan_id, choices, approver=None):
             raise PlanError([f"Plan {plan_id} is {rec['status'].replace('_', ' ')}, "
                              "so it can't be approved."])
         final, picked = apply_choices(rec["plan"], choices)
-        result = check(final, _raw(sid), rec.get("request", ""))
+        result = check(final, _raw(sid), rec.get("request", ""),
+                       dictionary=dictionary_mod.load(sid))
         if result["errors"]:
             raise PlanError(result["errors"])
         rec.update({"status": "locked", "final_plan": final, "choices": picked,

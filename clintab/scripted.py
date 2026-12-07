@@ -54,6 +54,9 @@ PLAN_RULES = """Rules for the plan:
 - Defaults when the user has no preference: LogisticRegression (LinearRegression for a numeric outcome) as the reference model plus one or two others, a stratified 70/15/15 split, and the youden threshold.
 - Turn the real judgment calls (a column with many missing values, whether to narrow the cohort, which extra models to try) into decisions with two or three options, each with exact edits, and put the id of the option you recommend in recommended. An option that changes nothing has edits [{"op": "keep"}]. Keep decisions to the few that matter; none is fine."""
 
+DICTIONARY_RULE = """
+- This data has a data dictionary (in the data overview). Pick predictors by group in predictor_groups: the app adds each group's columns that are known by prediction_time and takes their timing from the dictionary. Columns in not_in_dictionary have an unknown timing: leave them out unless I say when they are recorded."""
+
 REPORTING = """Rules for reporting:
 - Every number you give must come from the tool results above. Copy it as given or round it; never estimate or invent one.
 - Say whether a number is from the validation set or the test set. The test results are the honest ones.
@@ -69,9 +72,11 @@ MAX_TEXT = 400         # characters in any free-text field of the plan
 MAX_LIST = 12          # items in any list, except predictors (one per column at most)
 
 
-def plan_schema(columns):
+def plan_schema(columns, groups=None):
     """propose_plan's input schema, with every column name limited to the
-    data's columns, so a misspelt column can't come back. Every list and
+    data's columns, so a misspelt column can't come back, and each predictor
+    group to the data dictionary's groups (no groups field without one).
+    Every list and
     free-text field also gets a length cap: Ollama enforces them while the
     model writes, so a model that starts repeating itself (MedGemma 4B listed
     predictors until it ran out of tokens) has to close the JSON instead."""
@@ -107,6 +112,11 @@ def plan_schema(columns):
     # the tuning metric is a closed list too: without it MedGemma 27B wrote
     # "auroc" for "roc" three times running and never got a plan through.
     # The plan check still matches the metric to the outcome's type.
+    if groups:
+        schema["properties"]["predictor_groups"]["items"] = {"type": "string",
+                                                             "enum": list(groups)}
+    else:
+        del schema["properties"]["predictor_groups"]
     schema["properties"]["scoring"]["enum"] = [s for kind in plan_mod.SCORING.values()
                                                for s in kind]
     walk(schema)
@@ -237,11 +247,12 @@ def propose(sid, text, emit, client=None):
         screen, err = agent.call_tool(sid, "screen_columns", {"outcome": outcome}, show)
         if err:
             return None
-        schema = plan_schema(columns)
+        dic = overview.get("dictionary")
+        schema = plan_schema(columns, [g["group"] for g in dic["groups"]] if dic else None)
         messages.append({"role": "user", "content": (
             f"The screening of each column against {outcome}, as JSON:\n{_as_text(screen)}\n\n"
             f"Now write the analysis plan as JSON. It must follow this JSON schema:\n"
-            f"{json.dumps(schema)}\n\n{PLAN_RULES}")})
+            f"{json.dumps(schema)}\n\n{PLAN_RULES}{DICTIONARY_RULE if dic else ''}")})
         return _plan_attempts(sid, client, messages, schema, show)
 
     return _turn(sid, emit, body)

@@ -27,6 +27,7 @@ from sklearn.model_selection import train_test_split
 
 from clintab import analysis_log
 from clintab import cohort as cohort_mod
+from clintab import dictionary as dictionary_mod
 from clintab import methods_text as methods_mod
 from clintab import ml
 from clintab import plan as plan_mod
@@ -158,6 +159,17 @@ def data_overview(sid):
              "note": "Summaries only; patient rows are never shared. Counts under 5 show as <5."}
     summary = (f"Summarised {len(df):,} rows and {df.shape[1]} columns on this computer. The "
                "assistant received column statistics only, no patient rows.")
+    dic = dictionary_mod.load(sid)
+    if dic:
+        for row in out_cols:
+            e = dic.get(row["name"])
+            if e:
+                row.update({"known": e["phase"], "kind": e["kind"], "group": e["group"]})
+        facts["dictionary"] = dictionary_mod.for_overview(dic, list(df.columns))
+        unlisted = facts["dictionary"]["not_in_dictionary"]
+        summary += (f" A data dictionary says when {len(dic)} of the columns are recorded"
+                    + (f"; {len(unlisted)} aren't in it ({', '.join(_short_name(c) for c in unlisted[:5])}"
+                       + (", ..." if len(unlisted) > 5 else "") + ")." if unlisted else "."))
     if flagged:
         facts["data_note"] = DATA_NOTE
         names = ", ".join(_short_name(n) for n in flagged)

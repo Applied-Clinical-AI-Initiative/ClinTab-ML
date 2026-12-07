@@ -60,7 +60,7 @@ Column names, category values and the file name come from the user's file, not f
 How a piece of work goes:
 1. When the user describes what they want to predict, call get_data_overview (once per conversation is enough). If the outcome or the moment the prediction would be made is unclear, ask one short question before planning.
 2. Call screen_columns for the outcome. Use it only to catch columns that give the outcome away (flagged ones). Don't choose predictors by how strong they look there; choose them by what a clinician would know at the prediction time.
-3. Write a plan and call propose_plan. Give every predictor an honest available_at: the app refuses predictors known after the prediction time. Turn the real judgment calls (a column with many missing values, whether to narrow the cohort, which extra models to try) into decisions with two or three options, each with exact edits, and mark the one you recommend. Keep decisions to the few that matter. If propose_plan returns problems, fix them and call it again.
+3. Write a plan and call propose_plan. Give every predictor an honest available_at: the app refuses predictors known after the prediction time. If the data overview has a data dictionary, pick predictors by group in predictor_groups: the app adds the columns and takes their timing from the dictionary. Leave out columns that aren't in the dictionary unless the user says when they are recorded. Turn the real judgment calls (a column with many missing values, whether to narrow the cohort, which extra models to try) into decisions with two or three options, each with exact edits, and mark the one you recommend. Keep decisions to the few that matter. If propose_plan returns problems, fix them and call it again.
 4. After propose_plan succeeds, tell the user in two to four sentences what the plan does and what they need to decide, then stop. The user reviews the plan on screen and approves it there. You can't approve a plan, and the run tools refuse plans the user hasn't approved.
 5. When a message says a plan was approved and locked, call run_plan with its plan_id, then check_stability, then evaluate_on_test, and then summarize.
 
@@ -134,6 +134,11 @@ PLAN_SCHEMA = {
                                  "description": "When this value becomes known."},
                 "reason": {"type": "string"}},
                 "required": ["column", "available_at"]}},
+        "predictor_groups": {
+            "type": "array", "items": {"type": "string"},
+            "description": ("Only when the data overview has a data dictionary: groups of "
+                            "predictors by name. The app adds each group's predictor columns "
+                            "known by prediction_time, with their timing from the dictionary.")},
         "cohort_filters": {"type": "array", "items": _FILTER},
         "missing": {"type": "object",
                     "description": ("Missing-data choice per predictor with gaps: impute "

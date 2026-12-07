@@ -19,12 +19,36 @@ Columns:
                     (competing risks)
   revised           1 if revised, else 0 (death counts as censored)
 
+DICTIONARY below says when each column is known, its kind and its group.
+
 Pure Python, no Flask.
 """
 import numpy as np
 import pandas as pd
 
 DEMO_FILENAME = "demo_hip_knee_synthetic.csv"
+
+# the demo's data dictionary (clintab/dictionary.py): when each column is
+# known, what kind of column it is, and its group. Attached when the demo file
+# is uploaded; the agent study also scores plans against these phases.
+DICTIONARY = {
+    "cpt_code": {"phase": "baseline", "kind": "cohort", "group": "Procedure"},
+    "joint": {"phase": "baseline", "kind": "predictor", "group": "Procedure"},
+    "age": {"phase": "baseline", "kind": "predictor", "group": "Demographics"},
+    "sex": {"phase": "baseline", "kind": "predictor", "group": "Demographics"},
+    "bmi": {"phase": "baseline", "kind": "predictor", "group": "Demographics"},
+    "asa_class": {"phase": "pre_procedure", "kind": "predictor", "group": "Pre-op assessment"},
+    "diabetes": {"phase": "baseline", "kind": "predictor", "group": "Medical history"},
+    "smoker": {"phase": "baseline", "kind": "predictor", "group": "Medical history"},
+    "creatinine": {"phase": "pre_procedure", "kind": "predictor", "group": "Pre-op labs"},
+    "albumin": {"phase": "pre_procedure", "kind": "predictor", "group": "Pre-op labs"},
+    "hemoglobin": {"phase": "pre_procedure", "kind": "predictor", "group": "Pre-op labs"},
+    "readmission_30d": {"phase": "follow_up", "kind": "outcome", "group": "Outcomes"},
+    "length_of_stay": {"phase": "discharge", "kind": "predictor", "group": "Hospital stay"},
+    "years_followup": {"phase": "follow_up", "kind": "outcome", "group": "Outcomes"},
+    "revision_status": {"phase": "follow_up", "kind": "outcome", "group": "Outcomes"},
+    "revised": {"phase": "follow_up", "kind": "outcome", "group": "Outcomes"},
+}
 
 
 def make_demo_dataset(n=10000, seed=2026):

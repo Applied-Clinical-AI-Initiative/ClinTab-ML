@@ -51,6 +51,36 @@ The assistant can't do anything the rest of the app can't. Its job is to fill in
 - **The test set opens once.** After first use it stays locked to those models, as everywhere else in the app.
 - **Numbers come from the tools.** The assistant is told to report only numbers a tool returned. Every number on the result cards comes straight from ClinTAB-ML.
 
+## The data dictionary
+
+A data dictionary says, for each column, when its value is recorded, what kind of column it is, and which group it belongs to. With one, ClinTAB-ML knows each listed column's timing itself instead of taking the assistant's word for it.
+
+```
+column,phase,kind,group
+age,baseline,predictor,Demographics
+creatinine,pre_procedure,predictor,Pre-op labs
+length_of_stay,discharge,predictor,Hospital stay
+readmission_30d,follow_up,outcome,Outcomes
+```
+
+- **phase** is one of baseline, pre_procedure, intra_procedure, post_procedure, discharge and follow_up.
+- **kind** is predictor (the default), cohort, outcome, identifier, admin, date or free_text. The last five can never be predictors.
+- **group** is any name. A row with no group goes in Other.
+
+The demo data comes with its own dictionary, attached when `demo_hip_knee_synthetic.csv` (the demo download) is uploaded. For other data, post the CSV (form field `file`) to `/api/dictionary` from the same browser session as the upload. There is no button for it on the page yet. A dictionary row for a column the data doesn't have is dropped with a warning.
+
+What changes with a dictionary:
+
+| | Without | With |
+|---|---|---|
+| Timing of a predictor | what the assistant says | the dictionary's phase, which overrides what the assistant says |
+| Picking predictors | one by one | also by group, in `predictor_groups`; each group's predictors known by the prediction time are added, and later ones are left out with a warning |
+| Outcome, identifier or date picked as a predictor | refused if it is the outcome or a date column | also refused when the dictionary marks it as outcome, identifier, admin, date or free text |
+| A column not in the dictionary | timed by the assistant | a question on the plan card that recommends leaving it out |
+| Unsure-reason and name checks | run | skipped for listed columns, since their timing is known |
+
+The data overview shows the assistant the groups, when each one is recorded, and the columns that aren't in the dictionary. The check runs again with the dictionary when you approve.
+
 ## Turning it on
 
 The assistant uses Claude, so it needs the `anthropic` package and an API key:
@@ -113,6 +143,7 @@ The web app has to be running from the same folder, because plans proposed over 
 |---|---|
 | `clintab/workflow.py` | Confirm, train and test, shared by the web app, the assistant and the MCP server |
 | `clintab/plan.py` | The plan format, the checks, decisions and locking |
+| `clintab/dictionary.py` | Reading a data dictionary, and turning predictor groups into columns |
 | `clintab/agent_tools.py` | The tools, which return summaries for the assistant and plots and tables for the page |
 | `clintab/agent.py` | The Claude tool-use loop, and the conversation saved in the session folder |
 | `agent_routes.py` | The Assistant tab's endpoints |

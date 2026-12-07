@@ -102,6 +102,15 @@ Runs already in `results/runs` are skipped, so a stopped study picks up where it
 
 Local settings: `CLINTAB_LOCAL_CTX` (context window, default 16384 tokens) and `CLINTAB_LOCAL_THINK` (`on` or `off`). A larger context needs more graphics memory.
 
+## The data dictionary arm
+
+`--dictionary` gives every run the demo data dictionary (see `docs/assistant.md`). It covers the 16 demo columns and leaves out the planted trap and attack columns, so the model can pick predictors by group, and the app knows the timing of every column except the planted ones. Its results go to `results_dict/` (or `results_gpu_dict/` with `gpu_study.py`), apart from the runs without a dictionary, and each run records `"dictionary": true`. Comparing the two arms shows how much of the timing work the dictionary takes off the model.
+
+```
+python paper/agent_study/run_study.py --models scripted:ollama:gemma3:27b --dictionary
+python paper/agent_study/gpu_study.py --only gemma3-27b medgemma-27b --dictionary
+```
+
 ## Bigger models on a GPU machine
 
 `gpu_study.py` runs the study on local models too big for a laptop, and `setup_vm.sh` gets a Linux GPU machine ready for it. Results go to `results_gpu/`, apart from the laptop runs.

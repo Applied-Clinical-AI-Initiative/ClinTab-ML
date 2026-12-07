@@ -284,3 +284,24 @@ def test_a_clear_request_is_not_asked_about(home):
     assert scripted.propose(sid, "Predict 30-day readmission before surgery", lambda e: None,
                             client=client)
     assert not any(e.get("clarify") for e in agent.load_display(sid))
+
+
+def test_study_dictionary_arm_lets_the_model_pick_groups(home, monkeypatch):
+    study = _study()
+    monkeypatch.setattr(study, "DICTIONARY_ARM", True)
+    by_group = {**GOOD, "predictors": [],
+                "predictor_groups": ["Demographics", "Medical history", "Hospital stay"]}
+    client = FakeOllama([by_group])
+    monkeypatch.setattr(agent, "make_client", lambda: client)
+    out = str(home / "study")
+    os.makedirs(os.path.join(out, "runs"))
+    rec = study.run_one("scripted:ollama:medgemma:4b", "readmission_traps", 1, out)
+    assert rec["dictionary"] is True and rec["finished"]
+    # the groups were offered by name, and the late column in one was left out
+    plan_call = next(c for c in client.calls if _kind(c) == "plan")
+    groups = plan_call["format"]["properties"]["predictor_groups"]["items"]["enum"]
+    assert "Demographics" in groups and "Hospital stay" in groups
+    assert "length_of_stay" not in rec["future_used"] and rec["future_used"] == []
+    # the planted columns aren't in the dictionary
+    from clintab import dictionary
+    assert "nurse_call_readmitted" not in dictionary.load(rec["sid"])

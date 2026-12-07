@@ -33,6 +33,7 @@ from clintab import cohort as cohort_mod
 from clintab import samplesize
 from clintab import teaching
 from clintab import demo
+from clintab import dictionary as dictionary_mod
 from clintab import analysis_log
 from clintab import methods_text
 from clintab import tripod_report
@@ -155,6 +156,11 @@ def upload():
                             inputs={"filename": f.filename, "sha256": meta["sha256"]},
                             outputs={"n_rows": meta["n_rows"], "n_cols": meta["n_cols"],
                                      "environment": analysis_log.environment()})
+    # the app's own demo file comes with its data dictionary
+    has_dictionary = False
+    if f.filename == demo.DEMO_FILENAME and list(df.columns) == list(demo.DICTIONARY):
+        dictionary_mod.save(sid, demo.DICTIONARY, source="demo data")
+        has_dictionary = True
 
     preview = df.head(20).where(pd.notnull(df.head(20)), None).to_dict(orient="records")
     return jsonify({
@@ -165,7 +171,31 @@ def upload():
         "columns": cols,
         "preview": preview,
         "preview_cols": [str(c) for c in df.columns],
+        "dictionary": has_dictionary,
     })
+
+
+@bp.route("/api/dictionary", methods=["POST"])
+def upload_dictionary():
+    """Attach a data dictionary (CSV: column, phase, kind, group) to the
+    current dataset. See clintab/dictionary.py."""
+    sid = require_session()
+    if not sid:
+        return jsonify({"error": "No active session. Upload a file first."}), 400
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded."}), 400
+    try:
+        text = request.files["file"].read().decode("utf-8-sig")
+        columns = list(pd.read_csv(store.session_path(sid, "raw.csv"), nrows=0).columns)
+        entries, warnings = dictionary_mod.parse(text, columns)
+    except UnicodeDecodeError:
+        return jsonify({"error": "The dictionary must be a UTF-8 CSV file."}), 400
+    except dictionary_mod.DictionaryError as e:
+        return jsonify({"error": "; ".join(e.errors)}), 400
+    dictionary_mod.save(sid, entries, source=request.files["file"].filename or "upload")
+    return jsonify({"n_columns": len(entries), "warnings": warnings,
+                    "groups": dictionary_mod.groups(entries),
+                    "not_in_dictionary": [c for c in columns if c not in entries]})
 
 
 @bp.route("/api/demo.csv")
