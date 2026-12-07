@@ -463,3 +463,15 @@ def test_performance_300k_rows_11_code_columns():
     as_num = df[code_cols].apply(pd.to_numeric, errors="coerce")
     expect = (as_num.isin([27130, 27447]) | ((as_num >= 29130) & (as_num <= 29139))).any(axis=1)
     assert flow[0]["n_after"] == int(expect.sum())
+
+
+def test_operator_and_value_are_read_when_op_and_values_are_missing():
+    # gpt-oss writes {"column": "cpt_code", "operator": "in", "value": [...]}
+    df = pd.DataFrame({"cpt_code": [27130, 27447, 27125, 27130]})
+    kept, _ = cohort.apply_filters(df, [{"column": "cpt_code", "operator": "in",
+                                         "value": ["27130", "27447"]}])
+    assert sorted(kept["cpt_code"]) == [27130, 27130, 27447]
+    # op and values win when both are given
+    kept, _ = cohort.apply_filters(df, [{"column": "cpt_code", "op": "in", "values": ["27125"],
+                                         "operator": "not_in", "value": ["27130"]}])
+    assert list(kept["cpt_code"]) == [27125]

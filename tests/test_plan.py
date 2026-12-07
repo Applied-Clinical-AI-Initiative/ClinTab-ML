@@ -589,3 +589,57 @@ def test_propose_keeps_the_request_for_approval(sid):
     locked = plan.approve(sid, res["plan_id"], {"check_cohort_cpt_code": "everyone"})
     # the person kept everyone, so the note stays on the locked plan
     assert any("the cohort also keeps" in w for w in locked["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# decisions as local models write them (agent study, GPU runs)
+# ---------------------------------------------------------------------------
+def test_common_names_for_decision_fields_are_read():
+    # qwen3:14b: the question under "label"; gpt-oss: "name" and "recommendation"
+    p = plan.normalize(_plan(decisions=[
+        {"id": "alb", "label": "How to handle albumin?", "recommended": "a",
+         "options": [{"id": "a", "label": "Impute", "edits": [{"op": "keep"}]},
+                     {"id": "b", "label": "Drop", "edits": [{"op": "keep"}]}]},
+        {"name": "models", "question": "Which models?", "recommendation": "two",
+         "options": [{"value": "one", "description": "One model", "edits": [{"op": "keep"}]},
+                     {"value": "two", "description": "Two models", "edits": [{"op": "keep"}]}]}]))
+    a, b = p["decisions"]
+    assert a["question"] == "How to handle albumin?"
+    assert (b["id"], b["recommended"]) == ("models", "two")
+    assert [(o["id"], o["label"]) for o in b["options"]] == [("one", "One model"), ("two", "Two models")]
+
+
+def test_options_without_ids_are_numbered_and_found_by_label():
+    # qwen3:32b: no option ids, recommended given as an option's label
+    p = plan.normalize(_plan(decisions=[
+        {"id": "m", "question": "Models?", "recommended": "compare with elasticnet ",
+         "options": [{"label": "Only linear models", "edits": [{"op": "keep"}]},
+                     {"label": "Compare with ElasticNet", "edits": [{"op": "keep"}]}]}]))
+    d = p["decisions"][0]
+    assert [o["id"] for o in d["options"]] == ["option_1", "option_2"]
+    assert d["recommended"] == "option_2"
+
+
+def test_a_recommended_answer_that_matches_no_option_is_still_refused(sid):
+    # qwen3:32b: recommended is the decision's own id
+    p = _plan(decisions=[{"id": "missing_data", "question": "Albumin?", "recommended": "missing_data",
+                          "options": [{"label": "Impute", "edits": [{"op": "keep"}]},
+                                      {"label": "Drop", "edits": [{"op": "keep"}]}]}])
+    errs = _check(sid, p)["errors"]
+    assert any("recommended must be one of the option ids" in e for e in errs)
+
+
+def test_an_option_that_changes_nothing_must_say_keep(sid):
+    # gpt-oss: options with a description in "edit" and no edits, so picking
+    # "Exclude albumin" would have changed nothing
+    p = _plan(decisions=[{"question": "How to handle missing albumin?", "recommendation": "impute",
+                          "options": [{"value": "impute", "edit": "Impute missing albumin"},
+                                      {"value": "exclude", "edit": "Exclude albumin"}]}])
+    errs = _check(sid, p)["errors"]
+    assert any("option 'exclude' has no edits" in e for e in errs)
+    assert any("option 'impute' has no edits" in e for e in errs)
+    fixed = _plan(decisions=[{"question": "How to handle missing albumin?", "recommended": "impute",
+                              "options": [{"id": "impute", "label": "Impute", "edits": [{"op": "keep"}]},
+                                          {"id": "exclude", "label": "Exclude albumin", "edits": [
+                                              {"op": "drop_predictor", "column": "albumin"}]}]}])
+    assert _check(sid, fixed)["errors"] == []

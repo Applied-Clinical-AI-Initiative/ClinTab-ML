@@ -442,7 +442,9 @@ def _check_filters(df, filters):
         if label is not None and not isinstance(label, str):
             errs.append("'label' must be text")
 
-        op = f.get("op")
+        # "operator" and "value" are read when "op" and "values" are missing
+        # (agent study: gpt-oss wrote them in 25 of 45 refused plans of one run)
+        op = f.get("op") if f.get("op") not in (None, "") else f.get("operator")
         op_n = op.strip().lower() if isinstance(op, str) else None
         if op_n not in OPS:
             if op in (None, ""):
@@ -455,7 +457,7 @@ def _check_filters(df, filters):
             errs.append(f"'{op_n}' works on one column, got {len(cols)}")
 
         spec = {"op": op_n, "columns": cols, "label": label.strip() if named else None}
-        values = f.get("values")
+        values = f.get("values") if f.get("values") is not None else f.get("value")
         if op_n in _CODE_OPS:
             codes, perrs = _parse_values(values) if values is not None else ([], [])
             errs.extend(perrs)

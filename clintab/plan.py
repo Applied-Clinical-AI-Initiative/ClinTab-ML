@@ -168,22 +168,45 @@ def normalize(raw):
                               if isinstance(slope, (list, tuple)) and len(slope) == 2 else None),
     }
     p["rationale"] = _str(raw.get("rationale"))
-    decisions = []
-    for d in raw.get("decisions") or []:
-        if not isinstance(d, dict):
-            continue
-        options = []
-        for o in d.get("options") or []:
-            if not isinstance(o, dict):
-                continue
-            edits = o.get("edits") or []
-            options.append({"id": _str(o.get("id")), "label": _str(o.get("label")),
-                            "edits": edits if isinstance(edits, list) else [edits]})
-        decisions.append({"id": _str(d.get("id")), "question": _str(d.get("question")),
-                          "why": _str(d.get("why")), "recommended": _str(d.get("recommended")),
-                          "options": options})
-    p["decisions"] = decisions
+    p["decisions"] = [_decision(d, i) for i, d in enumerate(raw.get("decisions") or [])
+                      if isinstance(d, dict)]
     return p
+
+
+def _first(d, *keys):
+    """The first of d's keys with a non-empty text value."""
+    return next((_str(d.get(k)) for k in keys if _str(d.get(k))), "")
+
+
+def _decision(d, i):
+    """One decision, tidied. Local models name the fields differently
+    (agent study: "label" for the question, "recommendation" for
+    recommended, options without ids recommended by their label), so the
+    common synonyms are read and missing ids are numbered. Nothing about
+    the analysis is guessed: an option's edits are taken only from "edits",
+    and a recommended answer that matches no option is kept as given for
+    check() to refuse."""
+    options = []
+    for j, o in enumerate(d.get("options") or []):
+        if not isinstance(o, dict):
+            continue
+        edits = o.get("edits")
+        edits = [] if edits is None else edits if isinstance(edits, list) else [edits]
+        oid = _first(o, "id", "key", "value", "name")
+        options.append({"id": oid or f"option_{j + 1}",
+                        "label": _first(o, "label", "text", "description", "title", "name") or oid,
+                        "edits": edits})
+    rec = _first(d, "recommended", "recommendation", "default")
+    ids = [o["id"] for o in options]
+    if rec and rec not in ids:
+        # the label (or the id in another case) of exactly one option
+        same = [o["id"] for o in options
+                if rec.casefold() in (o["label"].strip().casefold(), o["id"].casefold())]
+        if len(same) == 1:
+            rec = same[0]
+    return {"id": _first(d, "id", "name", "key") or f"decision_{i + 1}",
+            "question": _first(d, "question", "label", "title", "text", "prompt"),
+            "why": _str(d.get("why")), "recommended": rec, "options": options}
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +740,11 @@ def check(p, df, request=""):
         for o in opts:
             if not o["label"]:
                 errors.append(f"Decision {d['id']!r}: option {o['id']!r} needs a label.")
+            if not o["edits"]:
+                # picking it would change nothing, whatever its label says
+                errors.append(f"Decision {d['id']!r}: option {o['id']!r} has no edits. Give the "
+                              "edits that make the change, or [{\"op\": \"keep\"}] if it "
+                              "changes nothing.")
             try:
                 apply_edits(p, o["edits"], dfc.columns)
             except PlanError as e:
