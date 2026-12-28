@@ -643,3 +643,30 @@ def test_an_option_that_changes_nothing_must_say_keep(sid):
                                           {"id": "exclude", "label": "Exclude albumin", "edits": [
                                               {"op": "drop_predictor", "column": "albumin"}]}]}])
     assert _check(sid, fixed)["errors"] == []
+
+
+def test_verify_locked_rejects_tampered_plan_or_fingerprint(sid):
+    import json
+    from clintab import agent_tools, store
+
+    res = plan.propose(sid, _plan())
+    pid = res["plan_id"]
+    plan.approve(sid, pid, {}, approver={"kind": "person", "via": "web app"})
+    assert plan.verify_locked(sid, pid)["id"] == pid
+
+    # Case 1: final_plan edited after locking without updating fingerprint
+    pfile = store.session_path(sid, "plans.json")
+    data = json.loads(open(pfile, encoding="utf-8").read())
+    data["plans"][-1]["final_plan"]["models"].append("RandomForest")
+    open(pfile, "w", encoding="utf-8").write(json.dumps(data))
+
+    with pytest.raises(plan.PlanError, match="SHA-256 fingerprint"):
+        plan.verify_locked(sid, pid)
+    with pytest.raises(agent_tools.ToolError, match="SHA-256 fingerprint"):
+        agent_tools.run_plan(sid, pid)
+
+    # Case 2: both final_plan and stored fingerprint rewritten, still caught by analysis_log
+    data["plans"][-1]["fingerprint"] = plan.fingerprint(data["plans"][-1]["final_plan"])
+    open(pfile, "w", encoding="utf-8").write(json.dumps(data))
+    with pytest.raises(plan.PlanError, match="analysis log"):
+        plan.verify_locked(sid, pid)

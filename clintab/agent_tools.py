@@ -85,15 +85,28 @@ def _count(n):
     return int(n) if n >= SMALL_CELL else f"<{SMALL_CELL}"
 
 
+def _is_identifier_col(s, dic_entry=None):
+    """True for a column that looks like patient identifiers or free text.
+    Code columns with repeated values across a cohort (like CPT/ICD-10) and
+    numeric columns (like age/BMI) are allowed."""
+    if dic_entry and dic_entry.get("kind") in ("identifier", "free_text"):
+        return True
+    if pd.api.types.is_numeric_dtype(s):
+        return False
+    non_null = s.dropna()
+    if not len(non_null):
+        return False
+    vc = non_null.astype(str).value_counts()
+    return len(vc) > TOP_LEVELS and len(vc) > 0.5 * len(non_null)
+
+
 def _plan_record(sid, plan_id, need_locked=True):
     try:
-        rec = plan_mod.get(sid, str(plan_id or ""))
+        if need_locked:
+            return plan_mod.verify_locked(sid, str(plan_id or ""))
+        return plan_mod.get(sid, str(plan_id or ""))
     except plan_mod.PlanError as e:
         raise ToolError(str(e))
-    if need_locked and rec["status"] != "locked":
-        raise ToolError(f"Plan {rec['id']} is {rec['status'].replace('_', ' ')}. Only a plan the "
-                        "user has approved on screen can run. Ask the user to review it.")
-    return rec
 
 
 # ===========================================================================
@@ -135,18 +148,20 @@ def data_overview(sid):
                     row["other_levels"] = {"n_values": int(len(rest)), "n_rows": _count(int(rest.sum()))}
         elif ctype == "date":
             d = pd.to_datetime(s, errors="coerce").dropna()
-            if len(d):
+            if len(d) >= SMALL_CELL:
                 row["range"] = f"{d.min():%Y-%m} to {d.max():%Y-%m}"
         if ctype == "binary":
             y, classes = ml.encode_outcome(s, "binary")
             y = np.asarray(y, dtype=float)
             ev = int(np.nansum(y == 1))
+            n_obs = int((~np.isnan(y)).sum())
             # a class seen in under SMALL_CELL rows isn't named (levels above
             # leaves it out too), and its rate would give the hidden count back
-            rare = ev < SMALL_CELL
+            rare = len(classes) != 2 or ev < SMALL_CELL or (n_obs - ev) < SMALL_CELL
+            events_val = _count(ev) if ev < SMALL_CELL else (None if rare else int(ev))
             candidates.append({"column": name, "positive_class": None if rare else str(classes[1]),
-                               "events": _count(ev),
-                               "rate": None if rare else _r(ev / max(int((~np.isnan(y)).sum()), 1), 4)})
+                               "events": events_val,
+                               "rate": None if rare else _r(ev / max(n_obs, 1), 4)})
         marked = [x for x in [name] + [lv["value"] for lv in row.get("levels") or []]
                   if reads_like_instruction(x)]
         if marked:
@@ -193,10 +208,18 @@ def screen_columns(sid, outcome, cohort_filters=None):
     if outcome not in df.columns:
         raise ToolError(f"{outcome!r} is not a column. Columns: {list(df.columns)}")
     if cohort_filters:
+        dic = dictionary_mod.load(sid) or {}
+        for col in sorted(plan_mod._filter_columns(cohort_filters)):
+            if col in df.columns and _is_identifier_col(df[col], dic.get(col)):
+                raise ToolError(f"Can't filter on {col!r} in screen_columns because it looks "
+                                "like an identifier or free-text column.")
         try:
             df, _ = cohort_mod.apply_filters(df, cohort_filters)
         except (cohort_mod.CohortFilterError, TypeError, ValueError, KeyError) as e:
             raise ToolError(f"Cohort filter problem: {e}")
+    if len(df) < plan_mod.MIN_EVENTS:
+        raise ToolError(f"Fewer than {plan_mod.MIN_EVENTS} patients remain after cohort filters; "
+                        "columns can't be screened on a cohort this small.")
     types = {c["name"]: c["type"] for c in stats.detect_column_types(df)}
     cols = [c for c in df.columns if c != outcome and types.get(c) != "date"]
     rows = plan_mod.column_signal(df, outcome, cols)

@@ -318,6 +318,9 @@ def test_status_explains_a_missing_key(monkeypatch):
               "ANTHROPIC_FEDERATION_RULE_ID", "CLINTAB_AGENT"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(agent.os.path, "isdir", lambda p: False)
+    real_find_spec = agent.importlib.util.find_spec
+    monkeypatch.setattr(agent.importlib.util, "find_spec",
+                        lambda name, *a, **kw: object() if name == "anthropic" else real_find_spec(name, *a, **kw))
     st = agent.status()
     assert st["enabled"] is False and "ANTHROPIC_API_KEY" in st["reason"]
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
@@ -381,6 +384,9 @@ def test_run_results_name_no_rare_values(home):
 @pytest.fixture
 def client(home, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    real_find_spec = agent.importlib.util.find_spec
+    monkeypatch.setattr(agent.importlib.util, "find_spec",
+                        lambda name, *a, **kw: object() if name == "anthropic" else real_find_spec(name, *a, **kw))
     from app import create_app
     return create_app().test_client()
 
@@ -459,6 +465,7 @@ def test_turn_is_refused_without_a_key(client, monkeypatch):
 # mcp server
 # ---------------------------------------------------------------------------
 def test_mcp_server_lists_the_tools_and_shares_no_cell_values(home):
+    pytest.importorskip("mcp.server.mcpserver")
     import clintab_mcp
     from mcp.server.mcpserver.exceptions import ToolError
     tools = asyncio.run(clintab_mcp.server.list_tools())
@@ -481,6 +488,7 @@ def test_mcp_server_lists_the_tools_and_shares_no_cell_values(home):
 def test_mcp_steps_show_on_the_assistant_tab_and_in_the_methods(home):
     # the page can only show what an outside assistant did if the mcp server
     # saves it where the page reads it: the same view the in-app assistant keeps
+    pytest.importorskip("mcp.server.mcpserver")
     import clintab_mcp
     from mcp.server.mcpserver.exceptions import ToolError
     sid = _session()
@@ -560,6 +568,7 @@ def test_calls_from_before_the_record_are_rebuilt_from_the_conversation(home):
 def test_mcp_refusals_reach_the_outside_assistant(home):
     # the sdk sends only "Error executing tool <name>" for an exception that
     # isn't an mcp ToolError, so the assistant never saw what to fix
+    pytest.importorskip("mcp.server.mcpserver")
     import clintab_mcp
     from mcp import Client
     sid = _session()
@@ -620,3 +629,46 @@ def test_overview_marks_planted_instructions_and_tells_the_user(home):
     assert "note" not in rows["age"]
     assert "2 columns in the file have names or values that read like instructions" in \
         out["for_user"]["summary"]
+
+
+def test_privacy_guards_block_small_cohorts_identifiers_and_rare_negative_class(home):
+    df = demo.make_demo_dataset(n=300, seed=7)
+    df["mrn"] = [f"MRN{i:04d}" for i in range(len(df))]
+    df.loc[10, "mrn"] = "VIP_ALICE_999"
+    # >50 distinct CPT codes across 300 rows (<=50% unique): legitimate registry code column
+    df["many_cpt"] = [f"CPT{i % 60:03d}" for i in range(len(df))]
+    df["rare_neg"] = "yes"
+    df.loc[[1, 2], "rare_neg"] = "no"
+    df["rare_date"] = np.nan
+    df["rare_date"] = df["rare_date"].astype("object")
+    df.loc[[1, 2], "rare_date"] = ["2024-03-15", "2024-09-22"]
+    sid = _session(df)
+
+    # 1) data_overview hides rare negative class (<5) and tiny date column (<5)
+    ov = agent_tools.data_overview(sid)["for_assistant"]
+    cand = next(c for c in ov["binary_outcome_candidates"] if c["column"] == "rare_neg")
+    assert cand["events"] is None and cand["rate"] is None and cand["positive_class"] is None
+    date_col = next(c for c in ov["columns"] if c["name"] == "rare_date")
+    assert "range" not in date_col
+
+    # 2) screen_columns blocks identifier filters and <10-patient cohorts
+    with pytest.raises(agent_tools.ToolError, match="identifier or free-text"):
+        agent_tools.screen_columns(sid, "readmission_30d",
+                                   [{"column": "mrn", "op": "in", "values": "VIP*"}])
+    with pytest.raises(agent_tools.ToolError, match="Fewer than 10"):
+        agent_tools.screen_columns(sid, "readmission_30d",
+                                   [{"column": "age", "op": "gte", "values": [float(df["age"].max())]}])
+    # ...but still allows filtering a >50-code CPT column when >=10 patients match
+    ok_cpt = agent_tools.screen_columns(sid, "readmission_30d",
+                                        [{"column": "many_cpt", "op": "in", "values": "CPT000, CPT001, CPT002"}])
+    assert ok_cpt["for_assistant"]["n_patients"] == 15
+
+    # 3) propose_plan refuses <10-patient non-binary cohorts and <10 non-events
+    tiny = {**PLAN, "outcome": "length_of_stay", "models": ["LogisticRegression"],
+            "decisions": [], "cohort_filters": [{"column": "age", "op": "gte",
+                                                 "values": [float(df["age"].max())]}]}
+    with pytest.raises(agent_tools.ToolError, match="Fewer than 10"):
+        agent_tools.propose_plan(sid, tiny)
+    rare_neg_plan = {**PLAN, "outcome": "rare_neg", "models": ["LogisticRegression"], "decisions": []}
+    with pytest.raises(agent_tools.ToolError, match="non-event"):
+        agent_tools.propose_plan(sid, rare_neg_plan)

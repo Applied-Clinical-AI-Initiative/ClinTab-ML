@@ -111,18 +111,32 @@ def agent_turn():
     body = request.get_json(silent=True) or {}
     text = body.get("text")
     approved = body.get("approved_plan_id")
-    if agent.MODE == "scripted" and not approved and not str(text or "").strip():
+    mode = agent.MODE
+    if mode == "scripted" and not approved and not str(text or "").strip():
         return jsonify({"error": "Type a message first."}), 400
     q = queue.Queue()
+    done_sent = False
+
+    def emit(ev):
+        nonlocal done_sent
+        if ev.get("event") == "done":
+            done_sent = True
+        q.put(ev)
 
     def work():
         # scripted mode: code runs the steps and the model only writes
-        if agent.MODE == "scripted" and approved:
-            scripted.run(sid, approved, q.put)
-        elif agent.MODE == "scripted":
-            scripted.propose(sid, text, q.put)
-        else:
-            agent.run_turn(sid, q.put, text=text, approved_plan_id=approved)
+        try:
+            if mode == "scripted" and approved:
+                scripted.run(sid, approved, emit)
+            elif mode == "scripted":
+                scripted.propose(sid, text, emit)
+            else:
+                agent.run_turn(sid, emit, text=text, approved_plan_id=approved)
+        except Exception as e:
+            emit({"event": "error", "text": f"The assistant stopped: {e}"})
+        finally:
+            if not done_sent:
+                emit({"event": "done"})
 
     threading.Thread(target=work, daemon=True).start()
 

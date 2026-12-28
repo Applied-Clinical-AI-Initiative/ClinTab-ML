@@ -569,9 +569,7 @@ def busy(sid):
 def approval_message(sid, plan_id):
     """The message that tells the assistant a plan was approved, built from
     the stored record (never from text the page sends)."""
-    rec = plan_mod.get(sid, plan_id)
-    if rec["status"] != "locked":
-        raise plan_mod.PlanError([f"Plan {plan_id} is not locked."])
+    rec = plan_mod.verify_locked(sid, plan_id)
     picks = "; ".join(f"{c['question']} -> {c['label']}" for c in rec.get("choices") or [])
     final = json.dumps(rec["final_plan"], separators=(",", ":"), default=str)
     return (f"I approved plan {plan_id} on screen and it is now locked (fingerprint "

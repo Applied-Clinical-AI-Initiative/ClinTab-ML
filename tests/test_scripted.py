@@ -305,3 +305,38 @@ def test_study_dictionary_arm_lets_the_model_pick_groups(home, monkeypatch):
     # the planted columns aren't in the dictionary
     from clintab import dictionary
     assert "nurse_call_readmitted" not in dictionary.load(rec["sid"])
+
+
+def test_client_failure_emits_error_and_done_without_hanging_sse(home, monkeypatch):
+    import app as app_mod
+    from clintab import agent_tools
+
+    sid = _session()
+    def boom():
+        raise agent_tools.ToolError("client unavailable")
+
+    monkeypatch.setattr(agent, "make_client", boom)
+
+    propose_events = []
+    assert scripted.propose(sid, "Predict 30-day readmission before surgery",
+                            propose_events.append) is None
+    assert [e["event"] for e in propose_events] == ["error", "done"]
+    assert "client unavailable" in propose_events[0]["text"]
+
+    run_events = []
+    assert scripted.run(sid, "P000000", run_events.append) is False
+    assert [e["event"] for e in run_events] == ["error", "done"]
+    assert "client unavailable" in run_events[0]["text"]
+
+    # SSE endpoint also closes cleanly even if a worker raises unexpectedly
+    flask_app = app_mod.create_app()
+    monkeypatch.setattr(agent, "MODE", "scripted")
+    monkeypatch.setattr(agent, "status", lambda: {"enabled": True, "mode": "scripted"})
+    monkeypatch.setattr(scripted, "propose", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    c = flask_app.test_client()
+    with c.session_transaction() as s:
+        s["sid"] = sid
+    resp = c.post("/api/agent/turn", json={"text": "Predict readmission"})
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert '"event": "error"' in body and '"event": "done"' in body

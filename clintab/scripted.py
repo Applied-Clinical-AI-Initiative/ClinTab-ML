@@ -222,9 +222,10 @@ def propose(sid, text, emit, client=None):
     """The user's request to a plan on screen. Returns the plan id, or None
     if no plan passed the checks."""
     request = str(text or "").strip()
-    client = client or agent.make_client()
 
     def body(show):
+        nonlocal client
+        client = client or agent.make_client()
         asked = any(ev.get("clarify") for ev in agent.load_display(sid))
         show({"event": "user", "text": request})
         overview, err = agent.call_tool(sid, "get_data_overview", {}, show)
@@ -319,9 +320,10 @@ RUN_STEPS = ("run_plan", "check_stability", "evaluate_on_test")
 def run(sid, plan_id, emit, client=None):
     """Run an approved (locked) plan's steps, then have the model summarize.
     Returns True if the test set was scored."""
-    client = client or agent.make_client()
 
     def body(show):
+        nonlocal client
+        client = client or agent.make_client()
         content = agent.approval_message(sid, plan_id)      # raises if not locked
         show({"event": "user", "text": f"Approved plan {plan_id}. Run it.",
               "approval": plan_id})

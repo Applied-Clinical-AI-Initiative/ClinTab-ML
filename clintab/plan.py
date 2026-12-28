@@ -579,14 +579,18 @@ def check(p, df, request="", dictionary=None):
     if n_outcome < len(dfc):
         warnings.append(f"{len(dfc) - n_outcome} patients have no value for {outcome}; "
                         "they are left out of training and testing.")
+    if n_outcome < MIN_EVENTS:
+        errors.append(f"Fewer than {MIN_EVENTS} patients have an observed value of {outcome}. "
+                      f"At least {MIN_EVENTS} are needed to fit any model.")
     events = None
     if task == "binary":
         y, classes = ml.encode_outcome(dfc[outcome], "binary")
         y = np.asarray(y, dtype=float)
         events = int(np.nansum(y == 1))
-        facts.update({"positive_class": str(classes[1]) if len(classes) == 2 else None,
-                      "events": events,
-                      "prevalence": round(events / max(n_outcome, 1), 4)})
+        rare = len(classes) != 2 or events < 5 or (n_outcome - events) < 5
+        facts.update({"positive_class": None if rare else str(classes[1]),
+                      "events": None if rare else events,
+                      "prevalence": None if rare else round(events / max(n_outcome, 1), 4)})
         if len(classes) != 2:
             errors.append(f"{outcome} needs two outcome values in the cohort.")
         elif events < MIN_EVENTS:
@@ -594,6 +598,16 @@ def check(p, df, request="", dictionary=None):
             # point to a patient, and the message goes to the assistant
             errors.append(f"Fewer than {MIN_EVENTS} patients have the event value of {outcome}. "
                           f"At least {MIN_EVENTS} are needed to fit any model.")
+        elif (n_outcome - events) < MIN_EVENTS:
+            errors.append(f"Fewer than {MIN_EVENTS} patients have the non-event value of "
+                          f"{outcome}. At least {MIN_EVENTS} are needed to fit any model.")
+    elif task == "multiclass":
+        vc = dfc[outcome].dropna().astype(str).value_counts()
+        if len(vc) < 2:
+            errors.append(f"{outcome} needs at least two outcome values in the cohort.")
+        elif int((vc >= 5).sum()) < 2:
+            errors.append(f"{outcome} needs at least two outcome classes with 5 or more "
+                          "patients to fit a model.")
 
     # predictors -------------------------------------------------------------
     seen, cols, timed = set(), [], []
@@ -915,6 +929,29 @@ def get(sid, plan_id):
     rec = next((r for r in list_plans(sid) if r["id"] == plan_id), None)
     if rec is None:
         raise PlanError([f"No plan with id {plan_id!r} in this dataset."])
+    return rec
+
+
+def verify_locked(sid, plan_id):
+    """Return a locked plan record after confirming its final_plan still
+    matches its stored SHA-256 fingerprint (and the plan_locked entry in the
+    analysis log, when present). Raises PlanError otherwise."""
+    rec = get(sid, plan_id)
+    if rec["status"] != "locked":
+        raise PlanError([f"Plan {rec['id']} is {rec['status'].replace('_', ' ')} (not locked). "
+                         "Only a plan the user has approved on screen can run. Ask the user to "
+                         "review it."])
+    final = rec.get("final_plan")
+    expected = rec.get("fingerprint")
+    if not isinstance(final, dict) or not expected or fingerprint(final) != expected:
+        raise PlanError([f"Plan {rec['id']} failed its SHA-256 fingerprint check: the stored "
+                         "plan no longer matches what was approved. Propose and approve a new plan."])
+    logged = next((e for e in reversed(analysis_log.read_log(sid))
+                   if e.get("action") == "plan_locked"
+                   and (e.get("inputs") or {}).get("plan_id") == rec["id"]), None)
+    if logged is not None and (logged.get("outputs") or {}).get("fingerprint") != expected:
+        raise PlanError([f"Plan {rec['id']}'s fingerprint does not match the approval recorded "
+                         "in the analysis log. Propose and approve a new plan."])
     return rec
 
 
