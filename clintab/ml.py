@@ -70,19 +70,37 @@ def _sklearn_version():
 
 # scikit-learn 1.8 deprecated LogisticRegression(penalty=...) (removal in
 # 1.10): l1_ratio now picks the penalty (0 = l2, 1 = l1, in between =
-# elastic net) and C=np.inf means no penalty. releases before 1.8 only
-# understand penalty=, so spell it the way the installed version expects.
+# elastic net) and C=np.inf means no penalty. scikit-learn 1.10 further
+# deprecated C in favour of alpha (= 1/C, with alpha=0.0 for no penalty).
+# Spell LogisticRegression parameters the way the installed version expects.
 _LOGREG_L1_RATIO_API = _sklearn_version() >= (1, 8)
+_LOGREG_ALPHA_API = _sklearn_version() >= (1, 10) or "alpha" in LogisticRegression().get_params()
 
 # grid keys that would quietly turn the unpenalized reference model into a
 # penalized one
-_PENALTY_KEYS = {"clf__C", "clf__penalty", "clf__l1_ratio"}
+_PENALTY_KEYS = {"clf__C", "clf__alpha", "clf__penalty", "clf__l1_ratio"}
 
 
 def _logistic(penalty, **kw):
     """LogisticRegression with penalty "none" | "l2" | "l1" | "elasticnet",
-    built without deprecation warnings on scikit-learn 1.3 through 1.9+."""
-    if _LOGREG_L1_RATIO_API:
+    built without deprecation warnings on scikit-learn 1.3 through 1.10+."""
+    if _LOGREG_ALPHA_API:
+        if "C" in kw:
+            c_val = kw.pop("C")
+            kw.setdefault("alpha", 0.0 if np.isinf(c_val) else 1.0 / float(c_val))
+        if penalty == "none":
+            kw["alpha"] = 0.0
+            kw["l1_ratio"] = 0.0
+        elif penalty == "l2":
+            kw.setdefault("alpha", 1.0)
+            kw["l1_ratio"] = 0.0
+        elif penalty == "l1":
+            kw.setdefault("alpha", 1.0)
+            kw["l1_ratio"] = 1.0
+        else:
+            kw.setdefault("alpha", 1.0)
+            kw.setdefault("l1_ratio", 0.5)
+    elif _LOGREG_L1_RATIO_API:
         if penalty == "none":
             kw["C"] = np.inf
             kw["l1_ratio"] = 0.0
@@ -121,10 +139,10 @@ def model_catalogue(task):
     RandomForestRegressor.
     """
     if task in ("binary", "multiclass"):
-        # liblinear only fits an ovr scheme and raises on n_classes >= 3 in
-        # current sklearn, fall back to saga (also supports l1) there.
-        lasso_solver = "saga" if task == "multiclass" else "liblinear"
-        lasso_max_iter = 3000 if task == "multiclass" else 2000
+        # liblinear only fits an ovr scheme (raising on n_classes >= 3) and was
+        # deprecated in scikit-learn 1.10; use saga there instead.
+        lasso_solver = "saga" if (task == "multiclass" or _LOGREG_ALPHA_API) else "liblinear"
+        lasso_max_iter = 3000 if lasso_solver == "saga" else 2000
         return {
             "LogisticRegression": {
                 # tighter tol than the 1e-4 default: odds ratios then agree
@@ -135,15 +153,17 @@ def model_catalogue(task):
             },
             "RidgeLogistic": {
                 "model": _logistic("l2", C=1.0, max_iter=2000, solver="lbfgs"),
-                "params": {"clf__C": [0.01, 0.1, 1, 10]},
+                "params": {"clf__alpha": [100, 10, 1, 0.1]} if _LOGREG_ALPHA_API else {"clf__C": [0.01, 0.1, 1, 10]},
             },
             "LassoLogistic": {
                 "model": _logistic("l1", solver=lasso_solver, max_iter=lasso_max_iter),
-                "params": {"clf__C": [0.01, 0.1, 1, 10]},
+                "params": {"clf__alpha": [100, 10, 1, 0.1]} if _LOGREG_ALPHA_API else {"clf__C": [0.01, 0.1, 1, 10]},
             },
             "ElasticNetLogistic": {
                 "model": _logistic("elasticnet", solver="saga", l1_ratio=0.5, max_iter=3000),
-                "params": {"clf__C": [0.1, 1, 10], "clf__l1_ratio": [0.2, 0.5, 0.8]},
+                "params": ({"clf__alpha": [10, 1, 0.1], "clf__l1_ratio": [0.2, 0.5, 0.8]}
+                           if _LOGREG_ALPHA_API
+                           else {"clf__C": [0.1, 1, 10], "clf__l1_ratio": [0.2, 0.5, 0.8]}),
             },
             "KNN": {
                 "model": KNeighborsClassifier(),
@@ -345,9 +365,14 @@ def train_one_model(name, df_train, df_val, outcome, feat_cols, task,
     estimator = cfg["model"]
     grid = param_grid if param_grid is not None else cfg["params"]
     if name == "LogisticRegression" and grid:
-        # the reference model stays unpenalized, a C or penalty grid would
-        # turn it into a ridge/lasso fit under the same name
+        # the reference model stays unpenalized, a C, alpha, or penalty grid
+        # would turn it into a ridge/lasso fit under the same name
         grid = {k: v for k, v in grid.items() if k not in _PENALTY_KEYS}
+    if _LOGREG_ALPHA_API and isinstance(estimator, LogisticRegression) and grid and "clf__C" in grid:
+        # translate older C grids to alpha (= 1/C) on scikit-learn 1.10+
+        grid = dict(grid)
+        c_vals = grid.pop("clf__C")
+        grid.setdefault("clf__alpha", [0.0 if np.isinf(v) else 1.0 / float(v) for v in c_vals])
     if isinstance(estimator, CalibratedClassifierCV) and grid:
         # older or hand-edited svm grids name the svc's own parameters
         # (clf__C, clf__kernel), route those to the wrapped estimator

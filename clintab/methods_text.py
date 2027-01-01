@@ -14,6 +14,7 @@ import math
 import re
 
 from clintab import analysis_log
+from clintab import plan as plan_mod
 
 _IGNORED = {"leakage_demo"}
 
@@ -280,7 +281,8 @@ def _sentence_sample_size(e):
 def _sentence_missing(e):
     i, o = e["inputs"], e["outputs"]
     decisions = i.get("missing") or {}
-    excluded = set(i.get("excluded") or [])
+    # columns an assistant's plan left out of the model aren't part of the analysis
+    excluded = set(i.get("excluded") or []) | set(i.get("unused") or [])
     pct = i.get("missing_pct", o.get("missing_pct"))
     fitted_on_train = "fill_values" in o
 
@@ -601,6 +603,79 @@ def _sentence_epi_hl(e, lookup):
 
 
 # ----------------------------------------------------------------------------
+# assistant plans (clintab/plan.py): proposed, approved by a person, locked, run
+# ----------------------------------------------------------------------------
+def _who_proposed(actor):
+    actor = actor or {}
+    if actor.get("kind") != "assistant":
+        return "was proposed"
+    via = actor.get("via")
+    how = f" through the {via}" if via else ""
+    return f"an AI assistant proposed{how}"
+
+
+def _sentence_plan(run, entries):
+    """The plan behind the latest assistant run: who proposed and approved
+    it, its fingerprint, the prediction time and the predictors."""
+    pid = run["inputs"].get("plan_id")
+    locked = next((e for e in reversed(entries) if e["action"] == "plan_locked"
+                   and e["inputs"].get("plan_id") == pid), None)
+    if locked is None:
+        return ""
+    proposed = next((e for e in entries if e["action"] == "plan_proposed"
+                     and e["inputs"].get("plan_id") == pid), None)
+    p = locked["outputs"].get("plan") or {}
+    approver = (locked.get("actor") or {}).get("kind")
+    who = _who_proposed((proposed or {}).get("actor"))
+    if who == "was proposed":
+        lead = f"The analysis followed a pre-specified plan ({pid}) that was proposed"
+    else:
+        lead = f"The analysis followed a pre-specified plan ({pid}) that {who}"
+    lead += (" and the analyst approved before any model was trained"
+             if approver == "person" else " and that was approved before any model was trained")
+    fp = locked["outputs"].get("fingerprint") or ""
+    sentence = lead + (f"; the approved plan was locked with SHA-256 fingerprint {fp[:16]}."
+                       if fp else ".")
+    preds = [x.get("column") for x in p.get("predictors") or [] if x.get("column")]
+    when = plan_mod.TIMING_LABELS.get(p.get("prediction_time"))
+    if preds and when:
+        sentence += (f" Predictions were to be made {when}, and the {len(preds)} predictors "
+                     f"({', '.join(preds)}) were limited to information available by then.")
+    elif preds:
+        sentence += f" The {len(preds)} predictors were {_join(preds)}."
+    choices = locked["inputs"].get("choices") or []
+    if choices:
+        picks = [f"\"{_clean(c.get('question', ''))}\" was answered \"{_clean(c.get('label', ''))}\""
+                 for c in choices]
+        sentence += (f" At approval, {'the open question' if len(picks) == 1 else 'the open questions'}"
+                     f" {_join(picks)}.")
+    return sentence
+
+
+_STABILITY_NAMES = {"AUROC": "the AUROC", "CalibrationSlope": "the calibration slope",
+                    "R2": "the R-squared", "MAE": "the mean absolute error",
+                    "RMSE": "the root mean squared error", "Accuracy": "the accuracy",
+                    "BalancedAccuracy": "the balanced accuracy", "MacroF1": "the macro F1"}
+
+
+def _sentence_stability(e):
+    i, o = e["inputs"], e["outputs"]
+    n_dev = o.get("development_patients")
+    who = f"the {n_dev} development patients" if n_dev else "the development patients"
+    sentence = (f"The stability of the {_display(i.get('model'))} model was checked by refitting "
+                f"it with its tuned settings on {i.get('n_splits', 'several')} random 70/15/15 "
+                f"re-splits of {who} (training and validation partitions; the test partition "
+                f"was not used)")
+    parts = []
+    for k, v in (o.get("distribution") or {}).items():
+        if isinstance(v, dict) and _finite(v.get("median")):
+            rng = (f" (middle 95% {_fmt(v['p2_5'])} to {_fmt(v['p97_5'])})"
+                   if _finite(v.get("p2_5")) and _finite(v.get("p97_5")) else "")
+            parts.append(f"{_STABILITY_NAMES.get(k, k)} had a median of {_fmt(v['median'])}{rng}")
+    return sentence + (": " + _join(parts) + "." if parts else ".")
+
+
+# ----------------------------------------------------------------------------
 # other analyses
 # ----------------------------------------------------------------------------
 def _sentence_adjusted_or(e):
@@ -761,6 +836,7 @@ _DEDUPE_KEY = {
     "epi_or": lambda i: tuple(str(i.get(k)) for k in "abcd"),
     "epi_nnt": lambda i: tuple(str(i.get(k)) for k in "abcd"),
     "adjusted_or": lambda i: (i.get("outcome"), tuple(i.get("features") or [])),
+    "stress_split_stability": lambda i: (i.get("plan_id"), i.get("model")),
 }
 
 
@@ -814,6 +890,15 @@ def generate_methods_text(session_id):
         add(_sentence_cohort(e))
     for e in _of(entries, "sample_size"):
         add(_sentence_sample_size(e))
+    # an assistant's plan, when the latest models came from one
+    # (a later confirm re-split the data, so the plan no longer describes it)
+    runs = _of(entries, "plan_run")
+    run = runs[-1] if runs else None
+    confirms = [n for n, e in enumerate(entries) if e["action"] == "confirm"]
+    if run and confirms and confirms[-1] > entries.index(run):
+        run = None
+    if run:
+        add(_sentence_plan(run, entries))
     for e in _of(entries, "confirm"):
         add(_sentence_confirm(e))
     for e in _of(entries, "upload_custom_split"):
@@ -825,6 +910,10 @@ def generate_methods_text(session_id):
         groups.setdefault(_train_group_key(e), []).append(e)
     for group in groups.values():
         add(_sentence_train_models(group))
+    if run:
+        for e in _of(entries, "stress_split_stability"):
+            if e["inputs"].get("plan_id") == run["inputs"].get("plan_id"):
+                add(_sentence_stability(e))
 
     tests = _of(entries, "test_model")
     internal = [e for e in tests if _source(e["inputs"]) == "internal_test"]

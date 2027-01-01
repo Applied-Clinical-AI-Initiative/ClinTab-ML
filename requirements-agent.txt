@@ -1,0 +1,5 @@
+# optional: the Assistant tab (clintab/agent.py) and the MCP server (clintab_mcp.py).
+# the rest of the app runs without these.
+-r requirements.txt
+anthropic>=1.0
+mcp>=2.3

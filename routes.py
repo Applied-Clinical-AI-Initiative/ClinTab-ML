@@ -1,8 +1,9 @@
 """routes.py
 Every HTTP endpoint. This file only does HTTP: parse the request, call into
-clintab/ (ml.py / stats.py / spline.py / epi.py / plots.py / validation.py /
-cohort.py / samplesize.py / teaching.py) for the real work, return JSON (or an
-SSE stream / a file download). No statistics or sklearn logic lives here.
+clintab/ (workflow.py for confirm, training and testing; ml.py / stats.py /
+spline.py / epi.py / plots.py / validation.py / cohort.py / samplesize.py /
+teaching.py) for the real work, return JSON (or an SSE stream / a file
+download). No statistics or sklearn logic lives here.
 """
 import hashlib
 import io
@@ -10,10 +11,8 @@ import json
 import math
 import os
 import queue
-import re
 import shutil
 import threading
-from datetime import datetime, timezone
 
 import joblib
 import numpy as np
@@ -22,7 +21,6 @@ from flask import (
     Blueprint, request, jsonify, session, Response, send_file,
     send_from_directory, current_app,
 )
-from sklearn.model_selection import train_test_split
 
 import clintab
 from clintab import store
@@ -31,14 +29,15 @@ from clintab import ml
 from clintab import plots
 from clintab import spline as spline_mod
 from clintab import epi
-from clintab import validation
 from clintab import cohort as cohort_mod
 from clintab import samplesize
 from clintab import teaching
 from clintab import demo
+from clintab import dictionary as dictionary_mod
 from clintab import analysis_log
 from clintab import methods_text
 from clintab import tripod_report
+from clintab import workflow
 
 bp = Blueprint("api", __name__)
 
@@ -60,25 +59,22 @@ def require_session():
 _safe = store.safe_name
 
 
-def _sanitize(o):
-    """Recursively make a payload strict-JSON safe: NaN/Infinity -> null, and
-    numpy scalars/arrays -> plain Python. Browsers' JSON.parse rejects the NaN
-    and Infinity tokens that Python's json module emits by default (e.g. from
-    a metric that's undefined for a degenerate train/val split)."""
-    if isinstance(o, float):
-        return o if math.isfinite(o) else None
-    if isinstance(o, np.floating):
-        f = float(o)
-        return f if math.isfinite(f) else None
-    if isinstance(o, np.integer):
-        return int(o)
-    if isinstance(o, np.ndarray):
-        return _sanitize(o.tolist())
-    if isinstance(o, dict):
-        return {k: _sanitize(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple)):
-        return [_sanitize(v) for v in o]
-    return o
+# the analysis steps live in clintab/workflow.py (shared with the assistant
+# and the mcp server); these names keep the rest of this file unchanged
+_sanitize = workflow.sanitize
+_now_iso = workflow.now_iso
+_model_identity = workflow.model_identity
+_record_test_use = workflow.record_test_use
+_apply_model_missing = workflow.apply_model_missing
+_derived_features = workflow.derived_features
+_feature_cols = workflow.feature_cols
+_num_or_none = workflow.num_or_none
+_cohort_payload = workflow.cohort_payload
+_outcome_imputed = workflow.outcome_imputed
+_load_model = workflow.load_model
+_flexible_calibration_fig = workflow.flexible_calibration_fig
+LOCK_MESSAGE = workflow.LOCK_MESSAGE
+THRESHOLD_METHODS = workflow.THRESHOLD_METHODS
 
 
 def _sha256_file(path):
@@ -89,130 +85,22 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def _now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-_TS_SUFFIX = re.compile(r"_\d{8}-\d{6}$")
-
-
-def _model_identity(name, mdl=None):
-    """(model type, outcome) for a saved model, from its sidecar meta, else
-    from the loaded object, else None. Used so logs and reports name models
-    by type and outcome instead of by file id."""
-    model_type, outcome = None, (mdl or {}).get("outcome")
-    try:
-        with open(store.model_meta_path(name)) as fh:
-            m = json.load(fh)
-        model_type = m.get("model") or model_type
-        outcome = m.get("outcome") or outcome
-    except (OSError, ValueError):
-        pass
-    if model_type is None and name and not name.endswith("_uploaded"):
-        stem = _TS_SUFFIX.sub("", name)
-        model_type = stem.split("_", 1)[0] if _TS_SUFFIX.search(name) else None
-    return model_type, outcome
-
-
-# ---------------------------------------------------------------------------
-# test-set lock: once the internal test partition has been used, testing a
-# model that wasn't in that first use needs a stated reason, because picking a
-# model after seeing test results makes the test results optimistic.
-# ---------------------------------------------------------------------------
-LOCK_MESSAGE = ("The internal test partition has already been used. Choosing a model "
-                "after seeing test results makes those results optimistic, so testing "
-                "a new model on it needs a reason, which is logged.")
-
-
 def _test_lock_gate(sid, names, unlock_reason):
     """Returns (error_response or None, new_models). new_models are the
     requested models outside the lock; if there are any and a reason was
     given, they are added to the lock and a test_unlock entry is logged."""
-    meta = store.load_meta(sid) or {}
-    lock = meta.get("test_lock")
-    if not lock:
-        return None, []
-    new = [n for n in names if n not in lock.get("models", [])]
-    if not new:
-        return None, []
-    if not unlock_reason:
-        return (jsonify({"error": LOCK_MESSAGE, "locked": True, "new_models": new,
-                         "locked_models": lock.get("models", [])}), 409), new
-    lock["models"] = list(lock.get("models", [])) + new
-    meta["test_lock"] = lock
-    store.save_meta(sid, meta)
-    analysis_log.log_action(sid, "test_unlock",
-                            inputs={"reason": unlock_reason, "models": new},
-                            outputs={"locked_models": lock["models"]})
+    locked, new = workflow.test_lock_check(sid, names, unlock_reason)
+    if locked is not None:
+        return (jsonify(locked), 409), new
     return None, new
-
-
-def _record_test_use(sid, evaluated):
-    """First use of the internal test partition: lock it to these models."""
-    if not evaluated:
-        return (store.load_meta(sid) or {}).get("test_lock")
-    meta = store.load_meta(sid) or {}
-    if not meta.get("test_lock"):
-        meta["test_lock"] = {"locked_at": _now_iso(), "models": list(evaluated)}
-        store.save_meta(sid, meta)
-    return meta["test_lock"]
 
 
 def _unlock_reason(body):
     return str(request.form.get("unlock_reason") or body.get("unlock_reason") or "").strip()
 
 
-def _apply_model_missing(df, mdl):
-    """Run new data (an external CSV, a single row) through the missing-data
-    handling the model was trained with: training-fitted fill values and
-    missing indicators. Session partitions already had it applied at confirm."""
-    mh = (mdl or {}).get("missing_handling")
-    if not mh:
-        return df
-    # never fill the outcome: rows without one are dropped from evaluation
-    decisions = {c: d for c, d in mh.get("decisions", {}).items() if c != mdl.get("outcome")}
-    return stats.apply_fitted_missing_handling(
-        df, decisions,
-        {"fills": mh.get("fills", {}), "indicators": mh.get("indicators", {})})
-
-
-def _derived_features(mdl):
-    """indicator columns the app builds itself, so a form shouldn't ask for them."""
-    return list(((mdl or {}).get("missing_handling") or {}).get("indicators", {}).values())
-
-
-def _feature_cols(meta, df, outcome, exclude):
-    """the model features: every column but the outcome, the excluded ones
-    and date columns (dates are never features)."""
-    exclude = list(exclude or [])
-    for c, t in (meta or {}).get("coltypes", {}).items():
-        if t == "date" and c not in exclude:
-            exclude.append(c)
-    return ml.feature_columns(df, outcome, exclude)
-
-
 def _sse(obj):
     return f"data: {json.dumps(_sanitize(obj))}\n\n"
-
-
-def _num_or_none(value, what):
-    """float, or None for a missing or blank value. ValueError with a plain
-    message otherwise."""
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{what} must be a number.")
-    if not math.isfinite(out):
-        raise ValueError(f"{what} must be a number.")
-    return out
-
-
-def _cohort_payload(flow, n_start):
-    n_final = flow[-1]["n_after"] if flow else n_start
-    return {"flow": flow, "lines": cohort_mod.summarize_flow(flow, n_start),
-            "n_start": int(n_start), "n_final": int(n_final)}
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +156,11 @@ def upload():
                             inputs={"filename": f.filename, "sha256": meta["sha256"]},
                             outputs={"n_rows": meta["n_rows"], "n_cols": meta["n_cols"],
                                      "environment": analysis_log.environment()})
+    # the app's own demo file comes with its data dictionary
+    has_dictionary = False
+    if f.filename == demo.DEMO_FILENAME and list(df.columns) == list(demo.DICTIONARY):
+        dictionary_mod.save(sid, demo.DICTIONARY, source="demo data")
+        has_dictionary = True
 
     preview = df.head(20).where(pd.notnull(df.head(20)), None).to_dict(orient="records")
     return jsonify({
@@ -278,7 +171,31 @@ def upload():
         "columns": cols,
         "preview": preview,
         "preview_cols": [str(c) for c in df.columns],
+        "dictionary": has_dictionary,
     })
+
+
+@bp.route("/api/dictionary", methods=["POST"])
+def upload_dictionary():
+    """Attach a data dictionary (CSV: column, phase, kind, group) to the
+    current dataset. See clintab/dictionary.py."""
+    sid = require_session()
+    if not sid:
+        return jsonify({"error": "No active session. Upload a file first."}), 400
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded."}), 400
+    try:
+        text = request.files["file"].read().decode("utf-8-sig")
+        columns = list(pd.read_csv(store.session_path(sid, "raw.csv"), nrows=0).columns)
+        entries, warnings = dictionary_mod.parse(text, columns)
+    except UnicodeDecodeError:
+        return jsonify({"error": "The dictionary must be a UTF-8 CSV file."}), 400
+    except dictionary_mod.DictionaryError as e:
+        return jsonify({"error": "; ".join(e.errors)}), 400
+    dictionary_mod.save(sid, entries, source=request.files["file"].filename or "upload")
+    return jsonify({"n_columns": len(entries), "warnings": warnings,
+                    "groups": dictionary_mod.groups(entries),
+                    "not_in_dictionary": [c for c in columns if c not in entries]})
 
 
 @bp.route("/api/demo.csv")
@@ -317,148 +234,10 @@ def confirm():
     if not sid:
         return jsonify({"error": "No active session. Upload a file first."}), 400
     body = request.get_json(force=True)
-
-    coltypes = body.get("types", {})          # {col: binary|categorical|continuous|date|exclude}
-    missing = body.get("missing") or {}       # {col: include|zero|impute|impute_indicator|remove}
-    ratios = body.get("ratios", [0.70, 0.15, 0.15])
-    method = body.get("method", "random")      # random | stratified
-    stratify_col = body.get("stratify_col") or None
-    smote_pref = bool(body.get("smote", False))
     try:
-        seed = int(body.get("seed", 42))
-        r = [float(x) for x in ratios]
-    except (TypeError, ValueError):
-        return jsonify({"error": "Split ratios and seed must be numbers."}), 400
-    if len(r) != 3 or min(r) <= 0:
-        return jsonify({"error": "Train, validation and test shares must all be above zero."}), 400
-    r = [x / sum(r) for x in r]
-    if not isinstance(missing, dict):
-        return jsonify({"error": "Missing-data decisions must be an object of {column: decision}."}), 400
-    bad = sorted({str(d) for d in missing.values() if d not in stats.MISSING_DECISIONS})
-    if bad:
-        return jsonify({"error": f"Unknown missing-data decision(s): {bad}. "
-                                 f"Use one of {list(stats.MISSING_DECISIONS)}."}), 400
-
-    filters = body.get("cohort") or []
-    df = pd.read_csv(store.session_path(sid, "raw.csv"))
-    # the cohort comes first, so missingness, fills and the split all
-    # describe the study cohort, not the whole file
-    cohort_info = None
-    if filters:
-        n_start = len(df)
-        try:
-            df, flow = cohort_mod.apply_filters(df, filters)
-        except cohort_mod.CohortFilterError as e:
-            return jsonify({"error": str(e), "problems": e.problems}), 400
-        except (TypeError, ValueError) as e:
-            return jsonify({"error": f"Could not apply the cohort filters: {e}",
-                            "problems": [str(e)]}), 400
-        if len(df) == 0:
-            return jsonify({"error": "No rows are left after the cohort filters. "
-                                     "Loosen a filter and try again.",
-                            "cohort": _cohort_payload(flow, n_start)}), 400
-        cohort_info = _cohort_payload(flow, n_start)
-    # measured before anything is dropped or filled, for the log and tripod
-    missing_pct = stats.missing_percentages(df)
-    missing = {c: d for c, d in missing.items() if c in df.columns}
-
-    # drop removed + excluded columns now; fills wait until after the split so
-    # they can be learned from the training partition alone
-    excluded = [c for c, t in coltypes.items() if t == "exclude"]
-    removed = [c for c, d in missing.items() if d == "remove"]
-    df = df.drop(columns=[c for c in df.columns if c in set(excluded) | set(removed)])
-    kept_types = {c: t for c, t in coltypes.items()
-                  if t != "exclude" and c in df.columns}
-
-    if method == "stratified" and stratify_col not in df.columns:
-        return jsonify({"error": "Choose a column to stratify by (it can't be excluded or removed)."}), 400
-
-    # split -------------------------------------------------------------
-    # stratify on string labels, so a still-missing value is just one more level
-    strat = df[stratify_col].astype(str) if method == "stratified" else None
-    try:
-        train, temp = train_test_split(df, test_size=(r[1] + r[2]),
-                                       random_state=seed, stratify=strat)
-        strat2 = temp[stratify_col].astype(str) if strat is not None else None
-        val_frac = r[1] / (r[1] + r[2])
-        val, test = train_test_split(temp, test_size=(1 - val_frac),
-                                     random_state=seed, stratify=strat2)
-    except (ValueError, TypeError):
-        # stratification can fail on tiny/rare classes -> fall back to random
-        try:
-            train, temp = train_test_split(df, test_size=(r[1] + r[2]), random_state=seed)
-            val, test = train_test_split(temp, test_size=(r[2] / (r[1] + r[2])),
-                                         random_state=seed)
-        except ValueError:
-            return jsonify({"error": "Not enough rows to make three non-empty partitions."}), 400
-        if method == "stratified":
-            method = "random (stratify fell back)"
-
-    # class imbalance note: reports the minority share (observed values, before
-    # any fill), never recommends resampling (it usually worsens calibration,
-    # van den Goorbergh et al. 2022)
-    smote_hint = None
-    if stratify_col and stratify_col in df.columns:
-        balance = stats.class_balance(df[stratify_col])
-        if balance is not None:
-            smote_hint = {"column": stratify_col, **balance}
-
-    # missing data: fill values come from the training partition only, then
-    # the same values go to validation, test and the full cleaned dataset
-    fitted = stats.fit_missing_handling(train, missing, kept_types)
-    train, val, test, df = (stats.apply_fitted_missing_handling(p, missing, fitted)
-                            for p in (train, val, test, df))
-    for ind in fitted["indicators"].values():
-        kept_types[ind] = "binary"
-
-    # save cleaned full dataset + partitions
-    df.to_csv(store.session_path(sid, "full.csv"), index=False)
-
-    for name, part in [("train", train), ("val", val), ("test", test)]:
-        part.to_csv(store.session_path(sid, f"{name}.csv"), index=False)
-
-    meta = store.load_meta(sid)
-    meta.update({
-        "stage": "confirmed",
-        "custom_split": False,          # a new split replaces any uploaded one
-        "coltypes": kept_types,
-        "missing": missing,
-        "missing_pct": missing_pct,
-        "fill_values": fitted["fills"],
-        "indicators": fitted["indicators"],
-        "excluded": excluded,
-        "split": {"ratios": r, "method": method, "stratify_col": stratify_col, "seed": seed},
-        "smote_pref": smote_pref,
-        "n_rows_clean": int(len(df)),
-        "n_train": int(len(train)), "n_val": int(len(val)), "n_test": int(len(test)),
-        "smote_hint": smote_hint,
-        "cohort": ({"filters": filters, "flow": cohort_info["flow"],
-                    "n_start": cohort_info["n_start"], "n_final": cohort_info["n_final"]}
-                   if cohort_info else None),
-    })
-    store.save_meta(sid, _sanitize(meta))
-    if cohort_info:
-        analysis_log.log_action(sid, "cohort_filter", inputs={"filters": filters},
-                                outputs=_sanitize({"flow": cohort_info["flow"],
-                                                   "n_start": cohort_info["n_start"],
-                                                   "n_final": cohort_info["n_final"]}))
-    analysis_log.log_action(sid, "confirm",
-                            inputs={"method": method, "ratios": r, "seed": seed,
-                                    "stratify_col": stratify_col, "smote_pref": smote_pref,
-                                    "missing": missing, "missing_pct": missing_pct,
-                                    "excluded": excluded, "smote_hint": smote_hint,
-                                    # 0 tells the reports an earlier cohort no longer applies
-                                    "cohort_filters": len(filters) if cohort_info else 0},
-                            outputs={"n_rows": int(len(df)), "n_train": len(train),
-                                     "n_val": len(val), "n_test": len(test),
-                                     "fill_values": fitted["fills"],
-                                     "indicators": fitted["indicators"],
-                                     "removed": removed,
-                                     "fill_source": "training partition"})
-    return jsonify({"ok": True, "n_train": len(train), "n_val": len(val),
-                    "n_test": len(test), "method": method, "smote_hint": smote_hint,
-                    "missing_pct": missing_pct, "fill_values": fitted["fills"],
-                    "indicators": fitted["indicators"], "cohort": cohort_info})
+        return jsonify(workflow.confirm(sid, body))
+    except workflow.WorkflowError as e:
+        return jsonify(e.payload), e.status
 
 
 # ===========================================================================
@@ -594,27 +373,6 @@ def train_upload_split():
     return jsonify({"ok": True, "n_train": len(train_df), "n_val": len(val_df), "columns": cols})
 
 
-THRESHOLD_METHODS = ("youden", "sensitivity", "specificity", "prevalence", "fixed")
-
-
-def _outcome_imputed(meta, outcome):
-    """A message when confirm filled missing values of this outcome column
-    (an imputed outcome is not an observed one), else None. A user-supplied
-    split never went through confirm, so it is not checked."""
-    if meta.get("custom_split"):
-        return None
-    filled = (outcome in (meta.get("fill_values") or {})
-              or outcome in (meta.get("indicators") or {}))
-    pct = meta.get("missing_pct")
-    had_missing = pct is None or (pct or {}).get(outcome, 0) > 0
-    if not (filled and had_missing):
-        return None
-    return (f"The outcome {outcome} had missing values that were filled in at confirm, "
-            f"so some outcomes would be made up rather than observed. Set the "
-            f"missing-data choice for {outcome} to \"Include as is\" (rows with a missing "
-            f"outcome are then left out of training) and confirm again.")
-
-
 @bp.route("/api/train", methods=["POST"])
 def train_config():
     """Store the training configuration; execution happens on the SSE stream."""
@@ -622,79 +380,11 @@ def train_config():
     if not sid:
         return jsonify({"error": "No active session."}), 400
     body = request.get_json(force=True)
-    meta = store.load_meta(sid)
-
-    outcome = body.get("outcome")
-    train_cols = list(pd.read_csv(store.session_path(sid, "train.csv"), nrows=0).columns)
-    if outcome not in train_cols:
-        return jsonify({"error": f"Outcome column {outcome!r} is not in the training data."}), 400
-    # read teh whole outcome column, not a head sample: task detection counts
-    # distinct values, and a few hundred rows can show <=10 for a continuous
-    # outcome (e.g. length of stay) or miss a rare class completely.
-    task = ml.determine_task(pd.read_csv(store.session_path(sid, "train.csv"),
-                                         usecols=[outcome])[outcome])
-    unknown = [m for m in body.get("models", []) if m not in ml.model_catalogue(task)]
-    if unknown:
-        return jsonify({"error": f"Unknown model(s) for a {task} outcome: {unknown}"}), 400
-    guard = _outcome_imputed(meta, outcome)
-    if guard:
-        return jsonify({"error": guard}), 400
     try:
-        cv_folds = int(body["cv_folds"]) if body.get("cv_folds") else None
-        threshold = float(body.get("threshold", 0.5))
-    except (TypeError, ValueError):
-        return jsonify({"error": "cv_folds must be a whole number and threshold a number."}), 400
-    if cv_folds is not None and cv_folds < 2:
-        return jsonify({"error": "cv_folds must be at least 2."}), 400
-    thr_method, thr_target, recalibrate = None, None, False
-    if task == "binary":
-        thr_method = str(body.get("threshold_method") or "youden").strip().lower()
-        if thr_method not in THRESHOLD_METHODS:
-            return jsonify({"error": f"Unknown threshold method {thr_method!r}. "
-                                     f"Use one of {list(THRESHOLD_METHODS)}."}), 400
-        try:
-            thr_target = _num_or_none(body.get("threshold_target"), "The threshold target")
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-        if thr_method == "fixed" and thr_target is None and "threshold" in body:
-            thr_target = threshold          # older clients send the fixed value as threshold
-        if thr_method in ("fixed", "sensitivity", "specificity") and thr_target is None:
-            return jsonify({"error": f"The {thr_method} threshold method needs a target "
-                                     "value (threshold_target)."}), 400
-        if thr_method == "fixed" and not 0 < thr_target < 1:
-            return jsonify({"error": "A fixed threshold must be between 0 and 1."}), 400
-        if thr_method in ("sensitivity", "specificity") and not 0 < thr_target <= 1:
-            return jsonify({"error": f"A {thr_method} target must be above 0 and at most 1."}), 400
-        if thr_method not in ("fixed", "sensitivity", "specificity"):
-            thr_target = None
-        if thr_method == "fixed":
-            threshold = thr_target
-        recalibrate = bool(body.get("recalibrate", False))
-
-    cfg = {
-        "outcome": outcome,
-        "task": task,
-        "exclude": body.get("exclude", []),
-        "confounders": body.get("confounders", []),
-        "models": body.get("models", []),
-        "grids": body.get("grids", {}),         # {model: {param: [..]}}  (optional overrides)
-        "scoring": body.get("scoring", "roc"),
-        "grid_search": bool(body.get("grid_search", True)),
-        "smote": bool(body.get("smote", meta.get("smote_pref", False))),
-        "threshold": threshold,
-        # binary only: how the threshold is picked on the validation set,
-        # and whether predictions are logistically recalibrated there
-        "threshold_method": thr_method,
-        "threshold_target": thr_target,
-        "recalibrate": recalibrate,
-        # k-fold cv on the training set for grid search, instead of the
-        # single validation set split, helps on small datasets. none keeps
-        # the default (validation set only).
-        "cv_folds": cv_folds,
-    }
-    meta["train_config"] = cfg
-    store.save_meta(sid, meta)
-    return jsonify({"ok": True, "task": task, "n_models": len(cfg["models"])})
+        cfg = workflow.make_train_config(sid, body)
+    except workflow.WorkflowError as e:
+        return jsonify(e.payload), e.status
+    return jsonify({"ok": True, "task": cfg["task"], "n_models": len(cfg["models"])})
 
 
 @bp.route("/api/train/stream")
@@ -702,171 +392,11 @@ def train_stream():
     sid = require_session()
     if not sid:
         return jsonify({"error": "No active session."}), 400
-    meta = store.load_meta(sid)
-    cfg = meta.get("train_config")
-    if not cfg:
-        return jsonify({"error": "No training configuration. Call /api/train first."}), 400
-
-    df_train = pd.read_csv(store.session_path(sid, "train.csv"))
-    df_val = pd.read_csv(store.session_path(sid, "val.csv"))
-
-    outcome = cfg["outcome"]
-    task = cfg["task"]
-    confounders = list(cfg.get("confounders", []))
-    # confounders are forced in, so they can't also be excluded
-    exclude = [c for c in cfg["exclude"] if c not in confounders]
-    # date columns should never be features
-    feat_cols = _feature_cols(meta, df_train, outcome, exclude)
-    confounders = [c for c in confounders if c in feat_cols]
-    coltypes = meta.get("coltypes", {})
-    # saved with each model so external data and single rows get the same
-    # training-fitted fills and indicators. not for a user-supplied split,
-    # whose files never went through the confirm-step handling.
-    missing_handling = None
-    if meta.get("missing") and not meta.get("custom_split"):
-        missing_handling = {"decisions": meta["missing"],
-                            "fills": meta.get("fill_values", {}),
-                            "indicators": meta.get("indicators", {})}
-
-    sse = _sse
-
-    def generate():
-        models = cfg["models"]
-        yield sse({"event": "start", "n_models": len(models), "task": task,
-                   "features": len(feat_cols), "outcome": outcome})
-        results = []
-        for i, name in enumerate(models):
-            yield sse({"event": "progress", "model": name, "index": i,
-                       "total": len(models),
-                       "pct": round(100 * i / max(len(models), 1)),
-                       "message": f"Training {name}…"})
-            try:
-                grid = cfg["grids"].get(name)
-                pipe, info = ml.train_one_model(
-                    name, df_train, df_val, outcome, feat_cols, task,
-                    param_grid=grid, scoring=cfg["scoring"],
-                    use_smote=cfg["smote"], do_grid_search=cfg["grid_search"],
-                    coltypes=coltypes, cv_folds=cfg["cv_folds"])
-                classes = info.get("classes")
-
-                # binary: optional recalibration, then the threshold, both
-                # fitted on the validation rows that have an outcome
-                threshold = cfg["threshold"]
-                thr_method = thr_target = recal = None
-                notes = []
-                if task == "binary":
-                    thr_method = cfg.get("threshold_method") or "fixed"
-                    thr_target = cfg.get("threshold_target")
-                    y_va, _ = ml.encode_outcome(df_val[outcome], task, classes)
-                    keep = ~pd.isna(y_va)
-                    X_va = df_val[feat_cols][keep]
-                    y_va = np.asarray(y_va, dtype=float)[keep].astype(int)
-                    if cfg.get("recalibrate"):
-                        pipe = validation.recalibrate(pipe, X_va, y_va)
-                        recal = {"a": pipe.a, "b": pipe.b}
-                        notes.append("Predictions were recalibrated on the validation set, "
-                                     "so the validation calibration shown here is optimistic "
-                                     "(it was fitted on these patients). Judge calibration "
-                                     "on the test set.")
-                    if thr_method == "fixed":
-                        threshold = thr_target if thr_target is not None else threshold
-                    else:
-                        choice = validation.choose_threshold(
-                            y_va, ml.predict_scores(pipe, X_va, task), thr_method, thr_target)
-                        threshold = choice["threshold"]
-                        notes.append("The threshold was chosen on the validation set, so "
-                                     "sensitivity and specificity there are optimistic. The "
-                                     "test set gives honest values.")
-
-                vmetrics, vcoords = ml.evaluate(pipe, df_val, outcome, feat_cols,
-                                                task, threshold=threshold,
-                                                classes=classes)
-
-                # adjusted odds ratios from an unpenalized glm on the training
-                # rows, next to the reference logistic model
-                odds = None
-                if name == "LogisticRegression" and task == "binary":
-                    try:
-                        odds = ml.adjusted_odds_ratios(df_train, outcome, feat_cols, coltypes)
-                    except Exception as e:
-                        notes.append(f"Adjusted odds ratios could not be computed: {e}")
-
-                # feature importance -> csv + png
-                imp = ml.feature_importance(pipe, df_val, outcome, feat_cols, task,
-                                            classes=classes)
-                ts = store.timestamp()
-                base = store.model_base_name(name, outcome, ts)
-                thr_fields = {"threshold": threshold, "threshold_method": thr_method,
-                              "threshold_target": thr_target, "recalibrated": recal is not None}
-                if recal is not None:
-                    thr_fields["recalibration"] = recal
-                joblib.dump({"pipe": pipe, "feat_cols": feat_cols, "outcome": outcome,
-                             "task": task, "classes": classes,
-                             "missing_handling": missing_handling, **thr_fields},
-                            store.model_path(base))
-                store_meta = {
-                    "model": name, "outcome": outcome, "task": task,
-                    "scoring": cfg["scoring"], "smote": info["smote"],
-                    "best_params": info["best_params"], "classes": classes,
-                    "features": feat_cols, "confounders": confounders,
-                    "val_metrics": vmetrics,
-                    **thr_fields, "created": ts,
-                    "session": sid,
-                }
-                if odds is not None:
-                    store_meta["odds_ratios"] = odds
-                with open(store.model_meta_path(base), "w") as fh:
-                    json.dump(_sanitize(store_meta), fh, indent=2, default=str)
-                imp.to_csv(os.path.join(store.EXPORTS, f"{base}_importance.csv"), index=False)
-
-                imp_png = plots.fig_to_png(plots.importance_plot(
-                    imp["feature"], imp["importance"], f"{name}: feature importance"))
-
-                results.append({"model": name, "metrics": vmetrics})
-                outputs = {"saved_as": base, "metrics": vmetrics,
-                           "n_train": info.get("n_train", int(len(df_train))), **thr_fields}
-                if task == "binary":
-                    # events = training rows in the positive (second) class
-                    y_tr, _ = ml.encode_outcome(df_train[outcome], task, classes)
-                    y_tr = np.asarray(y_tr, dtype=float)
-                    outputs["events"] = int(np.sum(y_tr == 1))
-                    if classes and len(classes) == 2:
-                        outputs["positive_class"] = str(classes[1])
-                try:
-                    # candidate parameters, one-hot with a reference level dropped
-                    outputs["n_parameters"] = ml.count_parameters(df_train, feat_cols, coltypes)
-                except Exception:
-                    pass
-                analysis_log.log_action(sid, "train_model",
-                                        inputs={"model": name, "outcome": outcome,
-                                                "task": task,
-                                                "scoring": cfg["scoring"],
-                                                "smote": info["smote"],
-                                                "tuned": info["tuned"],
-                                                "cv_folds": info["cv_folds"],
-                                                "confounders": confounders},
-                                        outputs=_sanitize(outputs))
-                if odds is not None:
-                    analysis_log.log_action(sid, "adjusted_or",
-                                            inputs={"outcome": outcome, "features": feat_cols},
-                                            outputs=_sanitize({k: odds.get(k) for k in (
-                                                "n", "events", "n_parameters", "epp")}))
-                done = {"event": "model_done", "model": name,
-                        "saved_as": base, "metrics": vmetrics,
-                        "best_params": info["best_params"],
-                        "coords": vcoords,
-                        "importance": imp.head(20).to_dict(orient="records"),
-                        "importance_png": imp_png,
-                        **thr_fields, "notes": notes,
-                        "pct": round(100 * (i + 1) / max(len(models), 1))}
-                if odds is not None:
-                    done["odds_ratios"] = odds
-                yield sse(done)
-            except Exception as e:
-                yield sse({"event": "model_error", "model": name, "error": str(e)})
-        yield sse({"event": "complete", "results": results})
-
-    return Response(generate(), mimetype="text/event-stream",
+    try:
+        events = workflow.train_events(sid)
+    except workflow.WorkflowError as e:
+        return jsonify(e.payload), e.status
+    return Response((_sse(ev) for ev in events), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
@@ -898,32 +428,6 @@ def delete_model(name):
         return jsonify({"error": "Model not found."}), 404
     store.delete_model(name)
     return jsonify({"ok": True})
-
-
-def _load_model(name):
-    """Load a saved model by name. Pickles run code when loaded, so this is
-    only for model files you trust (see the security note in the README)."""
-    if not store.model_exists(name):
-        raise FileNotFoundError(f"Model not found: {name}")
-    obj = joblib.load(store.model_path(name))
-    if not isinstance(obj, dict):       # raw pipeline pickle (user uploaded)
-        return {"pipe": obj, "feat_cols": None, "outcome": None,
-                "task": None, "classes": None, "threshold": 0.5}
-    return obj
-
-
-def _flexible_calibration_fig(coords, name="model", title="Calibration"):
-    """flexible calibration plot from ml.binary_metrics coords (or the same
-    keys flattened, as the page may send them back for a pdf)."""
-    flex = coords.get("calibration_flexible") or {}
-    binned = coords.get("calibration") or {}
-    return plots.flexible_calibration_plot(
-        flex.get("p_grid", coords.get("p_grid")), flex.get("observed", coords.get("observed")),
-        binned_pred=binned.get("prob_pred", coords.get("binned_pred")),
-        binned_obs=binned.get("prob_true", coords.get("binned_obs")),
-        predictions=coords.get("risk_histogram", coords.get("predictions")),
-        stats=coords.get("calibration_stats", coords.get("stats")),
-        name=coords.get("name", name), title=coords.get("title", title))
 
 
 @bp.route("/api/test", methods=["POST"])
@@ -976,103 +480,9 @@ def test_models():
             return err
         df = pd.read_csv(store.session_path(sid, "test.csv"))
 
-    roc_series, pr_series, dca_series = [], [], []
-    dca_base = None
-    out = {"models": [], "task": None}
-    evaluated = []
-    for name in names:
-        try:
-            mdl = _load_model(name)
-        except Exception as e:
-            out["models"].append({"name": name, "error": f"Could not load model: {e}"})
-            continue
-        pipe, feat_cols = mdl["pipe"], mdl["feat_cols"]
-        outcome, task = mdl["outcome"], mdl["task"]
-        # external rows get the model's own training-fitted fills/indicators
-        data = _apply_model_missing(df, mdl) if external else df
-        if outcome is None or outcome not in data.columns:
-            out["models"].append({"name": name, "error": "Outcome column not found in data."})
-            continue
-        if feat_cols is None:
-            feat_cols = [c for c in data.columns if c != outcome]
-        absent = [c for c in feat_cols if c not in data.columns]
-        if absent:
-            out["models"].append({"name": name, "error": f"Missing feature column(s): {absent[:5]}"})
-            continue
-        out["task"] = task
-        classes = mdl.get("classes")
-        if user_threshold is not None:
-            threshold, thr_source, how = user_threshold, "user", "user"
-        else:
-            saved = mdl.get("threshold")
-            threshold = 0.5 if saved is None else float(saved)
-            # how the saved threshold was picked, for the methods text
-            thr_source, how = "saved", mdl.get("threshold_method") or "fixed"
-        try:
-            metrics, coords = ml.evaluate(pipe, data, outcome, feat_cols, task, threshold, classes)
-        except Exception as e:
-            out["models"].append({"name": name, "error": f"Could not evaluate: {e}"})
-            continue
-        evaluated.append(name)
-        recalibrated = bool(mdl.get("recalibrated"))
-        if sid:
-            model_type, model_outcome = _model_identity(name, mdl)
-            if external:
-                inputs = {"model": name, "source": "external", **ext_info}
-            else:
-                inputs = {"model": name, "source": "internal_test", "n": int(len(df))}
-            inputs.update({"model_type": model_type, "outcome": model_outcome,
-                           "task": task, "threshold": threshold})
-            outputs = {"metrics": metrics, "threshold_method": how,
-                       "threshold_source": thr_source, "recalibrated": recalibrated}
-            if thr_source == "saved" and mdl.get("threshold_target") is not None:
-                outputs["threshold_target"] = mdl["threshold_target"]
-            if task == "binary":
-                outputs["dca"] = True
-            analysis_log.log_action(sid, "test_model", inputs=inputs,
-                                    outputs=_sanitize(outputs))
-        entry = {"name": name, "metrics": metrics, "coords": coords,
-                 "threshold": threshold, "threshold_method": thr_source,
-                 "recalibrated": recalibrated}
-        if task in ("binary", "continuous"):
-            corr = ml.feature_outcome_correlations(data, outcome, feat_cols, task, classes)
-            entry["correlations"] = corr.head(20).to_dict(orient="records")
-        if task == "binary":
-            roc_series.append({"name": name, **coords["roc"]})
-            pr_series.append({"name": name, **coords["pr"]})
-            entry["confusion_png"] = plots.fig_to_png(
-                plots.confusion_plot(coords["confusion"], title=f"{name}: confusion"))
-            entry["calibration_png"] = plots.fig_to_png(_flexible_calibration_fig(
-                coords, name=name, title=f"{name}: calibration"))
-            entry["calibration_stats"] = coords["calibration_stats"]
-            dca = coords["dca"]
-            if dca_base is None:
-                dca_base = {"thresholds": dca["threshold"], "treat_all": dca["treat_all"]}
-            dca_series.append({"name": name, "net_benefit": dca["net_benefit"]})
-        elif task == "continuous":
-            entry["residuals_png"] = plots.fig_to_png(plots.residual_plot(
-                coords["residuals"]["pred"], coords["residuals"]["resid"],
-                title=f"{name}: residuals"))
-            entry["pred_vs_actual_png"] = plots.fig_to_png(plots.pred_vs_actual_plot(
-                coords["pred_vs_actual"]["actual"], coords["pred_vs_actual"]["pred"],
-                title=f"{name}: predicted vs actual"))
-        elif task == "multiclass" and coords.get("roc"):
-            entry["roc_png"] = plots.fig_to_png(plots.roc_overlay(
-                coords["roc"], title=f"{name}: ROC (one-vs-rest)"))
-            entry["pr_png"] = plots.fig_to_png(plots.pr_overlay(
-                coords["pr"], title=f"{name}: PR (one-vs-rest)"))
-        out["models"].append(entry)
-
-    if roc_series:
-        out["roc_png"] = plots.fig_to_png(plots.roc_overlay(roc_series))
-        out["pr_png"] = plots.fig_to_png(plots.pr_overlay(pr_series))
-    if dca_series:
-        # every model is on the same 0.01 to 0.99 grid; treat all comes from
-        # the first model's data (the same rows unless outcomes differ)
-        out["dca"] = {**dca_base, "models": dca_series}
-        out["dca_png"] = plots.fig_to_png(plots.dca_plot(
-            dca_series, dca_base["treat_all"], dca_base["thresholds"]))
-    out["source"] = "external" if external else "internal_test"
+    out, evaluated = workflow.evaluate_models(sid, names, df, external=external,
+                                              ext_info=ext_info,
+                                              user_threshold=user_threshold)
     if not external:
         out["test_lock"] = _record_test_use(sid, evaluated)
     return jsonify(out)
@@ -1690,3 +1100,25 @@ def report_verify_log():
     if not sid:
         return jsonify({"error": "No active session."}), 400
     return jsonify(analysis_log.verify_log(sid))
+
+
+@bp.route("/api/report/log")
+def report_log():
+    """Every analysis log entry, oldest first, for the step-by-step view."""
+    sid = require_session()
+    if not sid:
+        return jsonify({"error": "No active session."}), 400
+    return jsonify({"entries": analysis_log.read_log(sid)})
+
+
+@bp.route("/api/report/log/download")
+def report_log_download():
+    """The raw analysis log (JSON Lines), exactly as written, hashes included."""
+    sid = require_session()
+    if not sid:
+        return jsonify({"error": "No active session."}), 400
+    path = analysis_log.log_path(sid)
+    if not os.path.exists(path):
+        return jsonify({"error": "Nothing has been logged yet."}), 404
+    return send_file(path, mimetype="application/x-ndjson", as_attachment=True,
+                     download_name=f"clintab_analysis_log_{sid}.jsonl")

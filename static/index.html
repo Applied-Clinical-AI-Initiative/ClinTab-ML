@@ -250,6 +250,15 @@
   .tag.ok{background:#e8f6ee;color:#23774a}
   .tag.warn{background:#fdf0e3;color:#a86511}
   .tag.err{background:#fdeceb;color:#a83a2c}
+  /* a tab whose step the assistant did */
+  .nav-by{display:inline-block;font-size:9.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;
+    padding:0 6px;border-radius:8px;margin-left:6px;background:rgba(255,255,255,.14);color:#cfe0f2;vertical-align:1px}
+  /* the assistant's results on the training and testing tabs */
+  .assist-panel .chat-card{margin:12px 0 0;max-width:none}
+  .assist-next{margin-top:14px;justify-content:flex-end}
+  .manual-box{margin-top:14px}
+  .manual-box > summary{cursor:pointer;font-weight:700;color:var(--brand-d);padding:10px 2px}
+  .manual-box.plain > summary{display:none}
   tr.row-good td{background:#f1f9f4}
   td.flag{color:#a86511;font-weight:700}
   h4.sub{margin:22px 0 10px;font-size:14px;padding-top:16px;border-top:1px solid var(--line)}
@@ -302,6 +311,63 @@
   .nav a.nav-sub{padding-left:30px;font-size:12.5px;color:#aebfd2}
   .nav a.nav-sub.active{color:#fff}
   .nav .step.icon svg{width:12px;height:12px}
+  /* assistant tab */
+  .chat{display:flex;flex-direction:column;gap:10px;max-height:64vh;min-height:120px;overflow:auto;padding:4px 2px}
+  .chat-empty{color:var(--muted);font-size:13px;padding:6px 2px}
+  .chat-msg{max-width:82%;padding:10px 13px;border-radius:12px;line-height:1.55}
+  .chat-msg p{margin:0 0 6px}.chat-msg p:last-child{margin:0}
+  .chat-msg ul{margin:4px 0 6px;padding-left:20px}
+  .chat-msg.user{align-self:flex-end;background:var(--brand);color:#fff;border-bottom-right-radius:4px;white-space:pre-wrap}
+  .chat-msg.user.approval{background:var(--ok)}
+  .chat-msg.assistant{align-self:flex-start;background:#f3f6fa;border:1px solid var(--line);border-bottom-left-radius:4px}
+  .chat-note{align-self:flex-start;font-size:12px;color:var(--muted);font-style:italic;padding:0 4px;max-width:82%}
+  .chat-tool{align-self:flex-start;font-size:12px;color:var(--muted);display:flex;gap:7px;align-items:center;padding:0 4px}
+  .chat-tool .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex-shrink:0}
+  .chat-tool.running .dot{background:var(--brand);animation:chatpulse 1s ease-in-out infinite}
+  .chat-tool.err{color:var(--err)}.chat-tool.err .dot{background:var(--err)}
+  .trace{display:flex;flex-direction:column;gap:4px}
+  .trace details{border:1px solid var(--line);border-radius:6px}
+  .trace summary{cursor:pointer;padding:6px 10px;font-size:13px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+  .trace summary .n{color:var(--muted);min-width:22px}
+  .trace summary .t{color:var(--muted);font-size:12px;min-width:70px}
+  .trace summary .who{font-size:12px;padding:1px 7px;border-radius:9px;border:1px solid var(--line);color:var(--muted)}
+  .trace summary .who.assistant{color:var(--brand);border-color:var(--brand)}
+  .trace summary .tool{font-family:ui-monospace,Consolas,monospace;font-size:12px;padding:1px 6px;border-radius:4px;background:var(--chip);color:var(--brand-d)}
+  .trace summary .what{font-weight:600}
+  .trace summary .sum{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px}
+  .trace .bad{color:var(--err);font-size:12px}
+  .trace .rec{padding:0 10px 10px}
+  .trace .rec h5{margin:8px 0 4px;font-size:12px;color:var(--muted);font-weight:600}
+  .trace pre{margin:0;max-height:320px;overflow:auto;font-size:11.5px;background:var(--bg,#f6f8fb);
+    border:1px solid var(--line);border-radius:6px;padding:8px;white-space:pre-wrap;word-break:break-word}
+  .btn-link{color:var(--brand);text-decoration:underline;align-self:center}
+  @keyframes chatpulse{0%,100%{opacity:.25}50%{opacity:1}}
+  .chat-card{align-self:stretch;background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .chat-card h4{margin:0 0 4px;font-size:14px}
+  .chat-card table{margin-top:8px}
+  .plan-card{border-left:4px solid var(--warn)}
+  .plan-card.locked{border-left-color:var(--ok)}
+  .plan-card.superseded{opacity:.55}
+  .plan-status{font-size:11px;font-weight:600;border-radius:10px;padding:2px 8px;margin-left:6px;vertical-align:middle}
+  .plan-status.awaiting_approval{background:#fdf0e3;color:#a86511}
+  .plan-status.locked{background:#e8f6ee;color:#23774a}
+  .plan-status.superseded{background:#eef1f4;color:#5b6673}
+  .plan-grid{display:grid;grid-template-columns:160px 1fr;gap:5px 14px;font-size:13px;margin:10px 0}
+  .plan-grid .k{color:var(--muted);font-weight:600;font-size:12px}
+  .plan-grid ul{margin:0;padding-left:18px}
+  .decision{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0;background:#fafcff}
+  .decision .q{font-weight:600}
+  .decision .why{font-size:12px;color:var(--muted);margin:2px 0 4px}
+  .decision label{font-weight:400;color:var(--ink);font-size:13px;display:flex;gap:7px;align-items:flex-start;margin:4px 0;cursor:pointer}
+  .decision input{margin-top:3px}
+  .model-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px}
+  .model-bar label{font-size:13px;margin:0}
+  .model-bar select{max-width:320px}
+  .model-bar #agentModelNote{flex:1;min-width:200px}
+  .chat-input{display:flex;gap:10px;margin-top:12px;align-items:flex-end}
+  .chat-input textarea{font-family:inherit;font-size:14px;min-height:46px;resize:vertical}
+  .chat-imgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:10px}
+  .chat-imgs img{width:100%;border:1px solid var(--line);border-radius:6px;background:#fff}
   /* lead block for the teaching tab */
   .lead-box{background:#fff;border:1px solid var(--line);border-left:3px solid var(--brand);border-radius:0 10px 10px 0;
     padding:14px 18px;margin:0 0 18px;font-size:13.5px;line-height:1.65}
@@ -318,6 +384,7 @@
     <nav class="nav" id="nav">
       <a data-tab="overview" class="active" style="margin-bottom:8px">Overview</a>
       <a data-tab="upload"><span class="step">1</span> Data Upload</a>
+      <a data-tab="assistant" class="nav-sub" title="Plan and run an analysis by chatting with an AI assistant"><span class="step icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></span> Assistant</a>
       <a data-tab="summary"><span class="step">2</span> Data Summary</a>
       <a data-tab="train"><span class="step">3</span> Model Training</a>
       <a data-tab="test"><span class="step">4</span> Model Testing</a>
@@ -505,6 +572,32 @@
       </div>
     </section>
 
+    <!-- ================= assistant ================= -->
+    <section class="section" id="tab-assistant">
+      <h2>Assistant</h2>
+      <p class="lead">Describe what you want to predict. The assistant looks at summaries of your data,
+        proposes an analysis plan for you to approve, then runs it with ClinTAB-ML's own tools.</p>
+      <div id="agentModelBar" class="panel model-bar" style="display:none">
+        <label for="agentModel"><b>Model</b></label>
+        <select id="agentModel"></select>
+        <span class="small muted" id="agentModelNote"></span>
+      </div>
+      <div id="agentOff" class="panel" style="display:none"></div>
+      <div id="agentMain" style="display:none">
+        <div class="panel">
+          <div class="chat" id="chatLog"></div>
+          <div class="chat-input">
+            <textarea id="chatText" rows="2" placeholder="For example: predict 30-day readmission, for use before surgery"></textarea>
+            <button id="chatSend" type="button">Send</button>
+          </div>
+          <div class="flex" style="margin-top:8px;justify-content:space-between">
+            <span class="small muted" id="agentPrivacy" style="flex:1"></span>
+            <button class="ghost sm" id="chatReset" type="button">Start over</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ================= summary ================= -->
     <section class="section" id="tab-summary">
       <h2>Data Summary</h2>
@@ -534,6 +627,9 @@
       <p class="lead">Pick an outcome and models, tune on the validation set, stream progress.</p>
       <div id="trainEmpty" class="panel muted">Confirm a dataset first.</div>
       <div id="trainBody" style="display:none">
+        <div id="trainAssistant"></div>
+        <details class="manual-box plain" id="manualTrain" open>
+        <summary>Train another model by hand</summary>
         <div class="panel">
           <h3>Optional: bring your own train / validation split</h3>
           <p class="hint">Skip the automatic split from Data Upload and train on your own pre-split
@@ -623,6 +719,7 @@
             <button onclick="document.querySelector('[data-tab=&quot;test&quot;]').click()">Move on to Model Testing →</button>
           </div>
         </div>
+        </details>
       </div>
     </section>
 
@@ -630,6 +727,7 @@
     <section class="section" id="tab-test">
       <h2>Model Testing</h2>
       <p class="lead">Evaluate saved models on the held-out test set or a new CSV. Overlay multiple ROC/PR curves.</p>
+      <div id="testAssistant"></div>
       <div class="panel">
         <h3>Saved &amp; uploaded models</h3>
         <div class="flex" style="margin-bottom:8px">
@@ -899,6 +997,12 @@
         <div class="panel">
           <h3>Analysis log</h3>
           <div class="small" id="logIntegrity"></div>
+          <p class="hint">Every step that changed the analysis, in order: who did it, what ran, and what went in and came out. Click a step to see its full record.</p>
+          <div class="flex" style="margin:8px 0">
+            <button class="ghost sm" onclick="loadLogSteps()">Refresh</button>
+            <a class="btn-link small" href="/api/report/log/download">Download the raw log (.jsonl)</a>
+          </div>
+          <div id="logSteps" class="trace"></div>
         </div>
         <div class="panel">
           <h3>Methods text</h3>
@@ -918,6 +1022,12 @@
           <div class="cards" id="tripodSummary" style="margin-bottom:14px"></div>
           <div class="scroll"><table id="tripodTable"></table></div>
         </div>
+      </div>
+      <div class="panel" id="callsPanel" style="display:none">
+        <h3>Assistant tool calls</h3>
+        <p class="hint">Every tool an AI assistant called on this dataset, from the Assistant tab or from an outside assistant over MCP, with the arguments it sent and exactly what it got back. Click a call to see both.</p>
+        <div class="flex" style="margin:8px 0"><button class="ghost sm" onclick="loadToolCalls()">Refresh</button></div>
+        <div id="toolCalls" class="trace"></div>
       </div>
     </section>
   </main>

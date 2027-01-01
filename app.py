@@ -18,8 +18,9 @@ from flask import Flask, jsonify, request
 from flask.json.provider import DefaultJSONProvider
 from werkzeug.exceptions import HTTPException
 
-from clintab import store
+from clintab import agent, store
 from routes import bp, _sanitize
+from agent_routes import agent_bp
 
 
 class SafeJSONProvider(DefaultJSONProvider):
@@ -51,6 +52,7 @@ def _env_flag(name):
 
 def create_app():
     store.ensure_dirs()
+    agent.load_choice()       # the model last picked on the Assistant tab
     # sys._meipass is where a pyinstaller build unpacks static/
     here = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     app = Flask(__name__, static_folder=os.path.join(here, "static"), static_url_path="/static")
@@ -58,6 +60,7 @@ def create_app():
     app.secret_key = _secret_key()
     app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024   # 512 mb uploads
     app.register_blueprint(bp)
+    app.register_blueprint(agent_bp)      # the Assistant tab
 
     # the front end always does r.json(), so api errors have to be json too
     @app.errorhandler(Exception)

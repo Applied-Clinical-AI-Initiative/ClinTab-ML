@@ -206,6 +206,7 @@ function parseNumberList(text) {
 // ---------- tab navigation ----------
 function refreshTab(tab) {
   if (tab === "summary") loadSummary();
+  if (tab === "assistant") initAssistant();
   if (tab === "train") initTrain();
   if (tab === "test") loadModels();
   if (tab === "teach") initTeach();
@@ -738,6 +739,7 @@ async function initTrain() {
   fillChecklist($("excludeSel"), d.columns.map(c => c.name));
   fillChecklist($("confoundSel"), d.columns.map(c => c.name));
   o.onchange = onOutcomeChange; onOutcomeChange();
+  renderTrainAssistant(await refreshAssistantTabs());
 }
 async function useCustomSplit() {
   const tf = $("customTrainCsv").files[0], vf = $("customValCsv").files[0];
@@ -1190,6 +1192,9 @@ async function loadModels() {
     if (hm && meta.task === "binary") hm.appendChild(opt(m.name));
   });
   updateDeleteSelectedBtn();
+  const r = await refreshAssistantTabs();
+  tickPlanModels(r);
+  renderTestAssistant(r);
 }
 function updateDeleteSelectedBtn() {
   const n = document.querySelectorAll(".tmdl:checked").length;
@@ -1986,8 +1991,89 @@ async function initReports() {
   const confirmed = d.active && d.meta && d.meta.stage === "confirmed";
   $("reportsEmpty").style.display = confirmed ? "none" : "block";
   $("reportsBody").style.display = confirmed ? "block" : "none";
+  // an assistant can call tools before the data is split, so this shows either way
+  $("callsPanel").style.display = d.active ? "block" : "none";
+  if (d.active) loadToolCalls();
   if (!confirmed) return;
-  loadMethodsText(); loadTripodReport(); loadLogCheck();
+  loadMethodsText(); loadTripodReport(); loadLogCheck(); loadLogSteps();
+}
+
+// ---------- the trace: analysis log steps and assistant tool calls ----------
+const LOG_STEP_LABEL = {
+  upload: "Uploaded data", confirm: "Split the data and handled missing values",
+  upload_custom_split: "Uploaded a custom split", cohort_filter: "Applied cohort filters",
+  sample_size: "Sample size calculation", train_model: "Trained a model",
+  test_model: "Scored on test patients", test_unlock: "Reopened the test set",
+  plan_proposed: "Plan proposed", plan_locked: "Plan approved and locked",
+  plan_run: "Ran the approved plan", stress_split_stability: "Stability check",
+  adjusted_or: "Adjusted odds ratios", fit_spline: "Fitted a spline",
+  leakage_demo: "Leakage teaching demo", epi_km: "Kaplan-Meier curves", epi_cox: "Cox model",
+  epi_cif: "Competing-risk incidence", epi_hl: "Hosmer-Lemeshow test",
+  epi_or: "Odds and risk ratios", epi_nnt: "Number needed to treat",
+};
+function whoLabel(a) {
+  if (!a) return { text: "Web app", cls: "" };
+  if (a.kind === "person") return { text: "You" + (a.via ? ` (${a.via})` : ""), cls: "" };
+  if (a.kind === "assistant") {
+    const via = a.via === "MCP server" ? "Outside assistant (MCP)" : "In-app assistant";
+    return { text: via + (a.model ? `, ${a.model}` : ""), cls: "assistant" };
+  }
+  return { text: a.kind || "?", cls: "" };
+}
+// the tool an assistant called to take this step (in-app or over MCP)
+function toolTag(a) {
+  return a && a.tool ? `<span class="tool" title="Tool the assistant called">${esc(a.tool)}</span>` : "";
+}
+function whenLabel(ts) {
+  if (!isNum(ts)) return "";
+  return new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
+function jsonBlock(title, obj) {
+  return `<h5>${esc(title)}</h5><pre>${esc(JSON.stringify(obj, null, 2))}</pre>`;
+}
+// one line saying which step this was: the plan, model or outcome it was about
+function logStepSummary(e) {
+  const i = e.inputs || {}, o = e.outputs || {};
+  const bits = [];
+  if (i.plan_id) bits.push(`plan ${i.plan_id}`);
+  if (i.model) bits.push(String(i.model).replace(/_\d{8}-\d{6}$/, ""));
+  if (i.outcome) bits.push(`outcome ${i.outcome}`);
+  if (i.filename) bits.push(i.filename);
+  if (e.action === "confirm" && isNum(o.n_train)) bits.push(`${o.n_train} / ${o.n_val} / ${o.n_test} patients`);
+  if (e.action === "plan_locked" && o.fingerprint) bits.push(`SHA-256 hash ${o.fingerprint.slice(0, 12)}`);
+  if (o.status) bits.push(String(o.status));
+  return bits.join(" · ");
+}
+async function loadLogSteps() {
+  const d = await jget("/api/report/log");
+  const box = $("logSteps");
+  if (d.error) { box.innerHTML = ""; return; }
+  const entries = d.entries || [];
+  if (!entries.length) { box.innerHTML = `<span class="muted small">Nothing logged yet.</span>`; return; }
+  box.innerHTML = entries.map((e, n) => {
+    const who = whoLabel(e.actor);
+    return `<details><summary><span class="n">${n + 1}</span><span class="t">${esc(whenLabel(e.timestamp))}</span>
+      <span class="who ${who.cls}">${esc(who.text)}</span>${toolTag(e.actor)}<span class="what">${esc(LOG_STEP_LABEL[e.action] || e.action)}</span>
+      <span class="sum">${esc(logStepSummary(e))}</span></summary>
+      <div class="rec">${jsonBlock("What went in", e.inputs)}${jsonBlock("What came out", e.outputs)}</div></details>`;
+  }).join("");
+}
+async function loadToolCalls() {
+  const d = await jget("/api/agent/calls");
+  const box = $("toolCalls");
+  const calls = d.calls || [];
+  if (!calls.length) { box.innerHTML = `<span class="muted small">No assistant has called a tool on this dataset yet.</span>`; return; }
+  box.innerHTML = calls.map((c, n) => {
+    const who = whoLabel(c.by);
+    const args = JSON.stringify(c.arguments || {});
+    const took = isNum(c.seconds) ? ` · ${fmt(c.seconds, 1)} s` : "";
+    return `<details><summary><span class="n">${n + 1}</span><span class="t">${esc(whenLabel(c.time))}</span>
+      <span class="who ${who.cls}">${esc(who.text)}</span><span class="what">${esc(c.tool)}</span>
+      <span class="sum">${esc(args.length > 90 ? args.slice(0, 90) + "…" : args)}${took}</span>
+      ${c.ok ? "" : `<span class="bad">refused</span>`}</summary>
+      <div class="rec">${jsonBlock("Arguments it sent", c.arguments || {})}
+        ${c.ok ? jsonBlock("What it got back", c.result) : jsonBlock("Why it was refused", c.error)}</div></details>`;
+  }).join("");
 }
 async function loadLogCheck() {
   const d = await jget("/api/report/verify-log");
@@ -2089,13 +2175,15 @@ function dlImpCsv(rows, fname) {
 // dataset history (sidebar)
 // =====================================================================
 function applySessionMeta(m) {
-  if (!m) { $("sessionTag").textContent = "No dataset loaded"; State.confirmed = false; State.cohort = null; return; }
+  if (!m) { $("sessionTag").textContent = "No dataset loaded"; State.confirmed = false; State.cohort = null;
+    markByAssistant("train", false); markByAssistant("test", false); return; }
   $("sessionTag").innerHTML = `Dataset: <b style="color:#fff">${esc(m.filename || "loaded")}</b><br>${m.n_rows || ""} rows`;
   State.confirmed = m.stage === "confirmed";
   State.coltypes = m.coltypes || {};
   // a confirmed session can carry its cohort flow in meta
   State.cohort = m.cohort && m.cohort.flow ? m.cohort : null;
   document.querySelector('[data-tab="upload"]').classList.toggle("done", State.confirmed);
+  refreshAssistantTabs();     // another dataset can have another plan, or none
 }
 
 async function loadDatasetList() {
@@ -2227,6 +2315,561 @@ function enableDragSelect(container) {
   });
 }
 ["modelList", "modelPickList"].forEach(id => enableDragSelect($(id)));
+
+// =====================================================================
+// assistant: chat with an AI that proposes a plan, which the user approves
+// here, then runs it with the app's own tools (clintab/agent.py)
+// =====================================================================
+const AGENT = { busy: false, enabled: false, plans: {}, toolLine: null, live: null,
+  nEvents: 0, polling: false };
+const TIMING_LABEL = {
+  baseline: "at baseline (admission or registration)", pre_procedure: "before the procedure",
+  intra_procedure: "during the procedure", post_procedure: "after the procedure",
+  discharge: "at discharge", follow_up: "during follow-up",
+};
+const MISSING_LABEL = { impute: "impute", impute_indicator: "impute + missing flag",
+  include: "leave missing (the model fills it)" };
+const PLAN_STATUS = { awaiting_approval: "Waiting for your approval", locked: "Approved and locked",
+  superseded: "Replaced by a newer plan" };
+
+// a little markdown: paragraphs, - lists, **bold**, `code` (escaped first)
+function mdLite(text) {
+  const blocks = String(text || "").trim().split(/\n{2,}/);
+  return blocks.map(b => {
+    const lines = b.split("\n");
+    const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+    if (lines.every(l => /^\s*([-*]|\d+\.)\s+/.test(l))) {
+      return `<ul>${lines.map(l => `<li>${inline(l.replace(/^\s*([-*]|\d+\.)\s+/, ""))}</li>`).join("")}</ul>`;
+    }
+    return `<p>${lines.map(inline).join("<br>")}</p>`;
+  }).join("");
+}
+
+const fromMcp = (rec) => ((rec || {}).proposed_by || {}).via === "MCP server";
+
+// the model picker: Claude models, and the models Ollama has on this computer
+// (each in scripted mode, and in tool mode when it can call tools)
+function renderModelPicker(m, st) {
+  const bar = $("agentModelBar"), sel = $("agentModel");
+  const models = (m && m.models) || [];
+  if (st.turned_off || !models.length) { bar.style.display = "none"; return; }
+  bar.style.display = "flex";
+  sel.innerHTML = "";
+  [["Claude (sends summaries to Anthropic)", x => !x.local],
+   ["On this computer (Ollama)", x => x.local]].forEach(([label, keep]) => {
+    const items = models.filter(keep);
+    if (!items.length) return;
+    const g = el("optgroup", { label });
+    items.forEach(x => g.appendChild(el("option", {
+      value: x.id, textContent: x.label + (x.ready ? "" : " (not available)"),
+      disabled: !x.ready && x.id !== m.current, title: x.why || x.note })));
+    sel.appendChild(g);
+  });
+  sel.value = m.current;
+  const cur = models.find(x => x.id === m.current);
+  $("agentModelNote").textContent = [cur ? cur.note : "",
+    m.ollama ? `No local models listed: ${m.ollama}` : ""].filter(Boolean).join(" ");
+}
+
+$("agentModel").addEventListener("change", async (e) => {
+  const sel = e.target, want = sel.value;
+  sel.disabled = true;
+  const r = await jpost("/api/agent/model", { model: want });
+  sel.disabled = false;
+  if (r.error) toast(r.error, "err");
+  else toast(`The assistant now uses ${want}.`, "ok");
+  initAssistant();
+});
+
+async function initAssistant() {
+  const [st, d, m] = await Promise.all([jget("/api/agent/status"), jget("/api/agent/history"),
+                                        jget("/api/agent/models")]);
+  const off = $("agentOff"), main = $("agentMain");
+  AGENT.enabled = !!st.enabled;
+  renderModelPicker(m, st);
+  const plans = d.plans || [];
+  // without the in-app assistant the tab still shows plans from an outside
+  // assistant (mcp server), so a person can approve them here
+  if (st.error || !st.has_data || (!st.enabled && !plans.length)) {
+    main.style.display = "none"; off.style.display = "block";
+    off.innerHTML = !st.has_data && !st.error
+      ? `<p class="muted" style="margin:0 0 10px">Upload a dataset first, or load the demo data, on the Data Upload tab. You don't need to confirm it: the assistant's plan sets the cohort, split and missing-data handling.</p>
+         <button onclick="goToUpload()">Go to Data Upload</button>`
+      : notice("warn", `<b>The assistant isn't available.</b> ${esc(st.error || st.reason || "")}<br>
+         Everything else in the app works without it.`);
+    return;
+  }
+  off.style.display = "none"; main.style.display = "block";
+  $("agentPrivacy").textContent = st.privacy || "";
+  const log = $("chatLog");
+  log.innerHTML = ""; AGENT.toolLine = null; AGENT.plans = {}; AGENT.live = null;
+  AGENT.nEvents = isNum(d.n_events) ? d.n_events : (d.events || []).length;
+  plans.forEach(p => { AGENT.plans[p.id] = p; });
+  if (!st.enabled) {
+    log.appendChild(el("div", { className: "chat-card" }, notice("warn",
+      `<b>The in-app assistant is off.</b> ${esc(st.reason || "")} Plans proposed by an outside assistant (MCP) still show here for you to approve.`)));
+  }
+  (d.events || []).forEach(ev => agentEvent(ev, true));
+  // plans no chat message shows (proposed through the mcp server)
+  // (plans from before the last "Start over" stay in the log and Reports, not here)
+  plans.filter(p => !log.querySelector(`.plan-card[data-plan="${p.id}"]`) && p.status !== "superseded"
+                    && (p.created || 0) > (d.cleared_at || 0))
+    .forEach(p => chatAppend(renderPlanCard(p)));
+  if (!log.children.length) {
+    log.innerHTML = `<div class="chat-empty">Tell the assistant what you'd like to predict and when the prediction would be made. For the demo data, try: <i>"Build a model for 30-day readmission after total hip or knee replacement, to use before surgery."</i></div>`;
+  }
+  setAgentBusy(!!d.busy);
+  log.scrollTop = log.scrollHeight;
+}
+
+function setAgentBusy(on) {
+  AGENT.busy = on;
+  const off = !AGENT.enabled;
+  $("chatSend").disabled = on || off; $("chatText").disabled = on || off; $("chatReset").disabled = on || off;
+  $("agentModel").disabled = on;
+  $("chatSend").textContent = on ? "Working…" : "Send";
+}
+
+function chatAppend(node) {
+  const log = $("chatLog");
+  const empty = log.querySelector(".chat-empty"); if (empty) empty.remove();
+  log.appendChild(node);
+  log.scrollTop = log.scrollHeight;
+  return node;
+}
+
+function agentEvent(ev, replay = false) {
+  const t = ev.event;
+  if (t === "user") {
+    chatAppend(el("div", { className: "chat-msg user" + (ev.approval ? " approval" : "") }, esc(ev.text)));
+  } else if (t === "assistant") {
+    chatAppend(el("div", { className: "chat-msg assistant" }, mdLite(ev.text)));
+  } else if (t === "note") {
+    chatAppend(el("div", { className: "chat-note" }, esc(ev.text)));
+  } else if (t === "check") {
+    chatAppend(el("div", { className: "chat-card" }, notice("warn", esc(ev.text))));
+  } else if (t === "tool_start") {
+    AGENT.toolLine = chatAppend(el("div", { className: "chat-tool running" },
+      `<span class="dot"></span><span class="txt">${esc(ev.label || ev.tool)}…</span>${viaTag(ev)}`));
+  } else if (t === "tool_progress") {
+    if (AGENT.toolLine) AGENT.toolLine.querySelector(".txt").textContent = ev.text;
+  } else if (t === "tool_live") {
+    liveTraining(ev);
+  } else if (t === "tool_done") {
+    const sum = ev.display && ev.display.summary;
+    const line = AGENT.toolLine || chatAppend(el("div", { className: "chat-tool" }, `<span class="dot"></span><span class="txt"></span>${viaTag(ev)}`));
+    line.className = "chat-tool";
+    line.querySelector(".txt").textContent = (ev.label || ev.tool) + (sum ? ": " + sum : "");
+    AGENT.toolLine = null;
+    renderToolDisplay(ev.tool, ev.display || {}, replay);
+  } else if (t === "tool_error") {
+    const line = AGENT.toolLine || chatAppend(el("div", {}, `<span class="dot"></span><span class="txt"></span>${viaTag(ev)}`));
+    line.className = "chat-tool err";
+    line.querySelector(".txt").textContent = ev.text;
+    AGENT.toolLine = null;
+  } else if (t === "error") {
+    chatAppend(el("div", { className: "chat-card" }, notice("err", esc(ev.text))));
+  } else if (t === "done") {
+    setAgentBusy(false);
+    refreshPlanCards();
+    refreshAssistantTabs();
+  }
+}
+
+function renderStabilityCard(d) {
+  const rows = Object.entries(d.distribution || {}).filter(([, v]) => v).map(([k, v]) =>
+    `<tr><td>${esc(k)}</td><td>${fmt(v.median, 3)}</td><td>${fmt(v.p2_5, 3)} to ${fmt(v.p97_5, 3)}</td><td>${fmt(v.min, 3)} to ${fmt(v.max, 3)}</td><td>${v.n}</td></tr>`).join("");
+  return el("div", { className: "chat-card" },
+    `<h4>Stability across random splits: ${esc(d.model)}</h4>
+     ${notice(d.status === "pass" ? "ok" : "warn", esc(d.verdict))}
+     <table><tr><th>Measure</th><th>Median</th><th>Middle 95%</th><th>Range</th><th>Splits</th></tr>${rows}</table>`);
+}
+
+function renderValidationCard(d) {
+  return renderResultCard("Validation results",
+    "From the validation patients, which also tuned the models and chose the threshold, so these run a little high.",
+    (d.models || []).map(m => ({ name: m.model, metrics: m.metrics })), d.task,
+    (d.models || []).map(m => m.importance_png).filter(Boolean), d.errors);
+}
+
+function renderTestCard(d) {
+  const imgs = [d.roc_png, d.pr_png, d.dca_png, ...(d.models || []).map(m => m.calibration_png)].filter(Boolean);
+  return renderResultCard("Test set results",
+    "From the held-out test patients, used once. These are the honest estimates.",
+    (d.models || []).map(m => ({ name: m.model, metrics: m.metrics, error: m.error })), d.task, imgs);
+}
+
+// =====================================================================
+// the assistant's results on the Model Training and Model Testing tabs.
+// a run plan's validation, stability and test results come from the plan
+// record (/api/agent/plan-results), so they show even after the
+// conversation is cleared, and a tab is green only when it shows them.
+// =====================================================================
+var PLAN_RESULTS = null;     // var: applySessionMeta can run before this line does
+
+async function loadPlanResults() {
+  try {
+    const d = await jget("/api/agent/plan-results");
+    PLAN_RESULTS = (d && d.result) || null;
+  } catch (e) {
+    PLAN_RESULTS = null;
+  }
+  return PLAN_RESULTS;
+}
+
+// a tab whose step the assistant did: green, with a small "assistant" tag.
+// green set by doing the step by hand is left alone.
+function markByAssistant(tab, on) {
+  const a = document.querySelector(`[data-tab="${tab}"]`);
+  if (!a) return;
+  const tag = a.querySelector(".nav-by");
+  if (on) {
+    a.classList.add("done");
+    a.dataset.byAssistant = "1";
+    if (!tag) a.appendChild(el("span", { className: "nav-by" }, "assistant"));
+  } else {
+    if (a.dataset.byAssistant) { a.classList.remove("done"); delete a.dataset.byAssistant; }
+    if (tag) tag.remove();
+  }
+}
+
+async function refreshAssistantTabs() {
+  const r = await loadPlanResults();
+  markByAssistant("train", !!(r && r.validation));
+  markByAssistant("test", !!(r && r.test));
+  const active = document.querySelector(".nav a.active");
+  if (active && active.dataset.tab === "train") renderTrainAssistant(r);
+  if (active && active.dataset.tab === "test") renderTestAssistant(r);
+  return r;
+}
+
+function staleNote(r) {
+  return r.stale ? notice("warn", esc("The data was split again after this plan ran, so these " +
+    "models no longer match the current training, validation and test patients.")) : "";
+}
+
+function renderTrainAssistant(r) {
+  const box = $("trainAssistant"), manual = $("manualTrain");
+  box.innerHTML = "";
+  const has = !!(r && r.validation);
+  manual.classList.toggle("plain", !has);    // no summary line without assistant results
+  manual.open = !has;
+  if (!has) return;
+  const panel = el("div", { className: "panel assist-panel" },
+    `<h3>Trained by the assistant under plan ${esc(r.plan.id)} <span class="tag">assistant</span></h3>
+     <p class="hint" style="margin-top:0">The locked plan you approved, and the models it trained.
+       Model Testing has their test results.</p>${staleNote(r)}`);
+  panel.appendChild(renderPlanCard(r.plan));
+  panel.appendChild(renderValidationCard(r.validation));
+  if (r.stability) panel.appendChild(renderStabilityCard(r.stability));
+  panel.appendChild(el("div", { className: "flex assist-next" },
+    `<button type="button">Move on to Model Testing →</button>`));
+  panel.querySelector(".assist-next button").onclick = () => document.querySelector('[data-tab="test"]').click();
+  box.appendChild(panel);
+}
+
+function renderTestAssistant(r) {
+  const box = $("testAssistant");
+  box.innerHTML = "";
+  if (!(r && r.test)) return;
+  const panel = el("div", { className: "panel assist-panel" },
+    `<h3>Tested by the assistant under plan ${esc(r.plan.id)} <span class="tag">assistant</span></h3>
+     <p class="hint" style="margin-top:0">Scored once on the held-out test patients. The test set is now
+       locked to these models, so these are the results to report. Their models are ticked below.</p>${staleNote(r)}`);
+  panel.appendChild(renderTestCard(r.test));
+  box.appendChild(panel);
+}
+
+// the plan's models come ticked on Model Testing once the assistant tested them
+function tickPlanModels(r) {
+  if (!(r && r.test)) return;
+  const names = new Set(r.models || []);
+  document.querySelectorAll("#modelPickList input.tmdl").forEach(cb => { if (names.has(cb.value)) cb.checked = true; });
+  if (typeof updateDeleteSelectedBtn === "function") updateDeleteSelectedBtn();
+}
+
+// a step an outside assistant ran through the mcp server says so
+function viaTag(ev) {
+  return ev && ev.via ? ` <span class="muted small">(outside assistant, ${esc(ev.via)})</span>` : "";
+}
+
+function renderToolDisplay(tool, d, replay) {
+  if (tool === "propose_plan" && d.plan) {
+    const rec = AGENT.plans[d.plan.id] || d.plan;
+    AGENT.plans[rec.id] = rec;
+    chatAppend(renderPlanCard(rec));
+  } else if (d.kind === "validation") {
+    const card = renderResultCard("Validation results",
+      "From the validation patients, which also tuned the models and chose the threshold, so these run a little high.",
+      d.models.map(m => ({ name: m.model, metrics: m.metrics })), d.task,
+      d.models.map(m => m.importance_png).filter(Boolean), d.errors);
+    // the finished card takes the place of the live table
+    if (AGENT.live && AGENT.live.card.isConnected) AGENT.live.card.replaceWith(card);
+    else chatAppend(card);
+    AGENT.live = null;
+    // the tabs turn green once they can show these results (refreshAssistantTabs)
+    if (!replay) {   // the plan confirmed a new split: other tabs now see it
+      jget("/api/session").then(s => applySessionMeta(s.active ? s.meta : null));
+      dataChanged();
+    }
+  } else if (d.kind === "stability") {
+    chatAppend(renderStabilityCard(d));
+  } else if (d.kind === "test") {
+    chatAppend(renderTestCard(d));
+  } else if (d.kind === "methods") {
+    chatAppend(el("div", { className: "chat-card" },
+      `<h4>Methods paragraph</h4><div class="paper" style="max-width:none;padding:18px 22px"><p>${esc(d.text)}</p></div>`));
+  }
+}
+
+// run_plan's models as they train: one row each, filled in when it finishes
+function liveTraining(ev) {
+  if (ev.live === "start") {
+    AGENT.live = { task: ev.task, order: ev.models || [], rows: {},
+      card: chatAppend(el("div", { className: "chat-card" })) };
+    AGENT.live.order.forEach(m => { AGENT.live.rows[m] = { status: "waiting" }; });
+  }
+  const L = AGENT.live;
+  if (!L) return;
+  if (ev.model && !L.rows[ev.model]) { L.order.push(ev.model); L.rows[ev.model] = {}; }
+  if (ev.live === "training") L.rows[ev.model].status = "training";
+  if (ev.live === "done") Object.assign(L.rows[ev.model], { status: "done", metrics: ev.metrics });
+  if (ev.live === "error") Object.assign(L.rows[ev.model], { status: "error", error: ev.error });
+  const n = L.order.filter(m => L.rows[m].status === "done").length;
+  const binary = L.task === "binary";
+  const keys = binary ? [] : [...new Set(L.order.flatMap(m =>
+    Object.keys(L.rows[m].metrics || {}).filter(k => isNum(L.rows[m].metrics[k]))))];
+  const status = (r) => r.status === "done" ? "Done" : r.status === "training" ? "Training…"
+    : r.status === "error" ? "Failed: " + esc(r.error) : "Waiting";
+  const head = binary
+    ? "<th>AUROC (95% CI)</th><th>Calibration slope (95% CI)</th><th>Brier</th><th>Sens.</th><th>Spec.</th>"
+    : keys.map(k => `<th>${esc(k)}</th>`).join("");
+  const rows = L.order.map(m => {
+    const r = L.rows[m], x = r.metrics || {}, ci = x.CI || {};
+    const cells = !r.metrics ? `<td colspan="${binary ? 5 : Math.max(keys.length, 1)}"></td>` : binary
+      ? `<td>${ciHtml(x.AUROC, ci.AUROC, 3)}</td><td>${ciHtml(x.CalibrationSlope, ci.CalibrationSlope, 2)}</td>
+         <td>${fmt(x.Brier, 3)}</td><td>${fmt(x.Sensitivity, 3)}</td><td>${fmt(x.Specificity, 3)}</td>`
+      : keys.map(k => `<td>${fmt(x[k], 3)}</td>`).join("");
+    return `<tr><td>${esc(m)}</td><td>${status(r)}</td>${cells}</tr>`;
+  }).join("");
+  L.card.innerHTML = `<h4>Training ${n} of ${L.order.length} models done</h4>
+    <div class="small muted">Validation results appear as each model finishes.</div>
+    <div class="scrollx"><table><tr><th>Model</th><th>Status</th>${head}</tr>${rows}</table></div>`;
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+
+// plots come as bare base64 (importance) or as a full data: URL (test plots);
+// prefixing a data: URL again gave an image the browser couldn't read
+function imgSrc(src) {
+  return String(src).startsWith("data:") ? src : `data:image/png;base64,${src}`;
+}
+
+function renderResultCard(title, note, models, task, images, errors) {
+  let table;
+  if (task === "binary") {
+    table = `<table><tr><th>Model</th><th>AUROC (95% CI)</th><th>AUPRC</th><th>Brier</th>
+      <th>Calibration slope (95% CI)</th><th>O:E</th><th>Threshold</th><th>Sens.</th><th>Spec.</th><th>N</th></tr>` +
+      models.map(m => m.error ? `<tr><td>${esc(m.name)}</td><td colspan="9">${esc(m.error)}</td></tr>` : (() => {
+        const x = m.metrics || {}, ci = x.CI || {};
+        return `<tr><td>${esc(m.name)}</td><td>${ciHtml(x.AUROC, ci.AUROC, 3)}</td><td>${fmt(x.AUPRC, 3)}</td>
+          <td>${fmt(x.Brier, 3)}</td><td>${ciHtml(x.CalibrationSlope, ci.CalibrationSlope, 2)}</td>
+          <td>${fmt(x.OE_ratio, 2)}</td><td>${fmt(x.Threshold, 3)}</td><td>${fmt(x.Sensitivity, 3)}</td>
+          <td>${fmt(x.Specificity, 3)}</td><td>${fmt(x.N)}</td></tr>`;
+      })()).join("") + "</table>";
+  } else {
+    const keys = [...new Set(models.flatMap(m => Object.keys(m.metrics || {}).filter(k => isNum((m.metrics || {})[k]))))];
+    table = `<table><tr><th>Model</th>${keys.map(k => `<th>${esc(k)}</th>`).join("")}</tr>` +
+      models.map(m => `<tr><td>${esc(m.name)}</td>${keys.map(k => `<td>${fmt((m.metrics || {})[k], 3)}</td>`).join("")}</tr>`).join("") + "</table>";
+  }
+  const errs = (errors || []).map(e => `${e.model}: ${e.error}`);
+  return el("div", { className: "chat-card" },
+    `<h4>${esc(title)}</h4><div class="small muted">${esc(note)}</div><div class="scrollx">${table}</div>
+     ${noticeList("err", errs, errs.length ? "Some models failed" : "")}
+     ${images.length ? `<div class="chat-imgs">${images.map(src => `<img src="${imgSrc(src)}" alt="">`).join("")}</div>` : ""}`);
+}
+
+function renderPlanCard(rec) {
+  const locked = rec.status === "locked";
+  const p = locked && rec.final_plan ? rec.final_plan : rec.plan;
+  const f = rec.facts || {};
+  const card = el("div", { className: "chat-card plan-card " + rec.status });
+  card.dataset.plan = rec.id; card.dataset.status = rec.status;
+  const preds = (p.predictors || []).map(x =>
+    `<li><b>${esc(x.column)}</b> <span class="muted">(${esc(TIMING_LABEL[x.available_at] || x.available_at)})</span>${x.reason ? ": " + esc(x.reason) : ""}</li>`).join("");
+  const miss = Object.entries(p.missing || {}).map(([c, m]) => `${esc(c)}: ${esc(MISSING_LABEL[m] || m)}`).join("; ");
+  const sp = p.split || {};
+  const outcomeTxt = esc(p.outcome) + (f.positive_class != null
+    ? ` <span class="muted">(event = ${esc(f.positive_class)}${isNum(f.prevalence) ? ", " + fmtPct(f.prevalence) + "% of patients" : ""})</span>` : "");
+  const sizeTxt = isNum(f.training_patients)
+    ? `About ${f.training_patients.toLocaleString()} training patients, ${f.training_events} events, ${f.n_parameters} parameters (${f.events_per_parameter} events per parameter). Riley minimum: ${f.riley_min_patients.toLocaleString()} patients, assuming a C-statistic of ${f.riley_c_statistic_assumed}.` : "";
+  const sc = p.success_criteria || {};
+  const scTxt = [isNum(sc.min_auroc) ? `AUROC at least ${sc.min_auroc}` : "",
+    Array.isArray(sc.calibration_slope) ? `calibration slope ${sc.calibration_slope[0]} to ${sc.calibration_slope[1]}` : ""].filter(Boolean).join("; ");
+  const thr = p.threshold_method ? esc(p.threshold_method) + (p.threshold_target != null ? ` (target ${esc(p.threshold_target)})` : "") : "";
+  let html = `<h4>Plan ${esc(rec.id)}: ${esc(p.title)} <span class="plan-status ${esc(rec.status)}">${esc(PLAN_STATUS[rec.status] || rec.status)}</span></h4>
+    ${fromMcp(rec) ? `<div class="small muted">Proposed by an outside assistant through the MCP server.</div>` : ""}
+    <div>${esc(p.question)}</div>
+    <div class="plan-grid">
+      <div class="k">Outcome</div><div>${outcomeTxt}</div>
+      <div class="k">Prediction made</div><div>${esc(TIMING_LABEL[p.prediction_time] || p.prediction_time)}</div>
+      <div class="k">Patients</div><div>${isNum(f.n_patients) ? f.n_patients.toLocaleString() + " in the cohort" : ""}${(f.cohort_lines || []).length ? `<ul>${f.cohort_lines.map(l => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}</div>
+      <div class="k">Predictors</div><div><ul>${preds}</ul></div>
+      ${miss ? `<div class="k">Missing data</div><div>${miss}</div>` : ""}
+      <div class="k">Split</div><div>${esc(sp.method)} ${(sp.ratios || []).map(r => Math.round(r * 100)).join("/")}, seed ${esc(sp.seed)}</div>
+      <div class="k">Models</div><div>${(p.models || []).map(esc).join(", ")}</div>
+      ${thr ? `<div class="k">Threshold</div><div>${thr}</div>` : ""}
+      ${scTxt ? `<div class="k">Good enough if</div><div>${esc(scTxt)}</div>` : ""}
+      ${sizeTxt ? `<div class="k">Sample size</div><div>${esc(sizeTxt)}</div>` : ""}
+    </div>`;
+  if (p.rationale) html += `<div class="small muted" style="margin-bottom:8px">${esc(p.rationale)}</div>`;
+  html += noticeList("warn", rec.warnings, (rec.warnings || []).length > 1 ? "Things to check" : "");
+  if (locked) {
+    const picks = (rec.choices || []).map(c => `${c.question} → ${c.label}`);
+    if (picks.length) html += `<div class="plan-grid"><div class="k">Your choices</div><div><ul>${picks.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div></div>`;
+    html += `<div class="small muted">Locked. SHA-256 hash of the approved plan: <code>${esc((rec.fingerprint || "").slice(0, 16))}</code>. The assistant can only run a plan with this exact hash.</div>`;
+  } else if (rec.status === "awaiting_approval") {
+    html += (p.decisions || []).map(dec => `<div class="decision" data-dec="${esc(dec.id)}">
+        <div class="q">${esc(dec.question)}</div>${dec.why ? `<div class="why">${esc(dec.why)}</div>` : ""}
+        ${dec.options.map(o => `<label><input type="radio" name="dec-${esc(rec.id)}-${esc(dec.id)}" value="${esc(o.id)}" ${o.id === dec.recommended ? "checked" : ""}>
+          <span>${esc(o.label)}${o.id === dec.recommended ? ' <span class="muted">(recommended)</span>' : ""}</span></label>`).join("")}
+      </div>`).join("");
+    html += `<div class="plan-problems"></div>
+      <div class="flex" style="margin-top:10px">
+        <button class="plan-approve" type="button">Approve and lock</button>
+        <button class="ghost plan-change" type="button">Ask for changes</button>
+      </div>`;
+  }
+  card.innerHTML = html;
+  const ok = card.querySelector(".plan-approve");
+  if (ok) ok.onclick = () => approvePlan(rec.id, card);
+  const ch = card.querySelector(".plan-change");
+  if (ch) ch.onclick = () => { const t = $("chatText"); t.value = "Change the plan: "; t.focus(); };
+  return card;
+}
+
+async function approvePlan(planId, card) {
+  if (AGENT.busy) return;
+  const choices = {};
+  card.querySelectorAll(".decision").forEach(d => {
+    const pick = d.querySelector("input:checked");
+    if (pick) choices[d.dataset.dec] = pick.value;
+  });
+  card.querySelector(".plan-approve").disabled = true;
+  const r = await jpost("/api/agent/approve", { plan_id: planId, choices });
+  if (r.error) {
+    card.querySelector(".plan-approve").disabled = false;
+    card.querySelector(".plan-problems").innerHTML = noticeList("err", r.problems || [r.error], r.error);
+    return;
+  }
+  AGENT.plans[planId] = r.plan;
+  card.replaceWith(renderPlanCard(r.plan));
+  if (AGENT.enabled && !fromMcp(r.plan)) {
+    agentTurn({ approved_plan_id: planId });
+  } else {
+    chatAppend(el("div", { className: "chat-note" },
+      esc(`Plan ${planId} is locked. The assistant that proposed it can now run it (run_plan with plan_id ${planId}).`)));
+  }
+}
+
+// plans can change status off screen (a newer proposal supersedes an older
+// one), so redraw any card whose status is out of date
+async function refreshPlanCards() {
+  // since= past the end: the plans and the event count, without the events
+  const d = await jget("/api/agent/history?since=1000000000");
+  if (isNum(d.n_events)) AGENT.nEvents = d.n_events;   // the turn just streamed them
+  updatePlanCards(d.plans || []);
+}
+function updatePlanCards(plans) {
+  plans.forEach(p => {
+    AGENT.plans[p.id] = p;
+    document.querySelectorAll(`.plan-card[data-plan="${p.id}"]`).forEach(card => {
+      if (card.dataset.status !== p.status) card.replaceWith(renderPlanCard(p));
+    });
+  });
+}
+
+// an outside assistant (mcp server) works in another process, so while the
+// Assistant tab is open the page checks for steps it has added since
+async function pollAssistant() {
+  if (AGENT.busy || AGENT.polling || document.hidden) return;
+  if (!$("tab-assistant").classList.contains("active")) return;
+  AGENT.polling = true;
+  try {
+    if ($("agentMain").style.display === "none") {
+      const d = await jget("/api/agent/history?since=1000000000");
+      if ((d.plans || []).length) await initAssistant();     // a first plan arrived
+      return;
+    }
+    const d = await jget(`/api/agent/history?since=${AGENT.nEvents}`);
+    if (d.error || !isNum(d.n_events)) return;
+    if (d.n_events < AGENT.nEvents) { await initAssistant(); return; }   // started over
+    AGENT.nEvents = d.n_events;
+    (d.events || []).forEach(ev => agentEvent(ev));
+    updatePlanCards(d.plans || []);
+  } catch (e) {
+    /* the server may be restarting; try again next time */
+  } finally {
+    AGENT.polling = false;
+  }
+}
+setInterval(pollAssistant, 3000);
+
+async function agentTurn(payload) {
+  if (AGENT.busy) return;
+  setAgentBusy(true);
+  let r;
+  try {
+    r = await fetch("/api/agent/turn", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload) });
+  } catch (e) {
+    agentEvent({ event: "error", text: "Cannot reach the server. Is python app.py still running?" });
+    setAgentBusy(false); return;
+  }
+  if (!r.ok || !r.body) {
+    let d = {}; try { d = await r.json(); } catch (e) { /* not json */ }
+    agentEvent({ event: "error", text: d.error || `Unexpected server response (HTTP ${r.status}).` });
+    setAgentBusy(false); return;
+  }
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "", sawDone = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        const line = chunk.split("\n").find(l => l.startsWith("data: "));
+        if (!line) continue;
+        let ev; try { ev = JSON.parse(line.slice(6)); } catch (e) { continue; }
+        if (ev.event === "done") sawDone = true;
+        agentEvent(ev);
+      }
+    }
+  } catch (e) {
+    agentEvent({ event: "error", text: "The connection to the server dropped." });
+  }
+  if (!sawDone) setAgentBusy(false);
+}
+
+$("chatSend").addEventListener("click", () => {
+  const t = $("chatText"), text = t.value.trim();
+  if (!text || AGENT.busy) return;
+  t.value = "";
+  agentTurn({ text });
+});
+$("chatText").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("chatSend").click(); }
+});
+$("chatReset").addEventListener("click", async () => {
+  if (AGENT.busy) return;
+  const ok = await showConfirm("Start over?", "This clears the conversation and its plans from this tab. Approved plans, trained models and the analysis log are kept, and the Reports tab still covers them.", "Start over");
+  if (!ok) return;
+  const r = await jpost("/api/agent/reset", {});
+  if (r.error) { toast(r.error, "err"); return; }
+  initAssistant();
+});
 
 // restore session tag on load
 jget("/api/session").then(d => applySessionMeta(d.active ? d.meta : null));

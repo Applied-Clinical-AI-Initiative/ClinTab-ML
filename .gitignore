@@ -127,3 +127,13 @@ dmypy.json
 ._*
 Thumbs.db
 desktop.ini
+
+# local secrets
+env
+.env
+
+# assistant study: each model's own app folder (sessions, saved models),
+# rebuilt by paper/agent_study/run_study.py; the runs/ traces are kept
+paper/agent_study/results*/home/
+# output of the demo script
+demo_out/

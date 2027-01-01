@@ -105,7 +105,7 @@ def environment():
     return env
 
 
-def log_action(session_id, action, inputs=None, outputs=None):
+def log_action(session_id, action, inputs=None, outputs=None, actor=None):
     """Append one structured entry and return it.
 
     action: short string identifying what happened, e.g. 'train_model',
@@ -113,6 +113,10 @@ def log_action(session_id, action, inputs=None, outputs=None):
     inputs / outputs: plain-JSON-safe dicts describing what went in and what
     came out, e.g. inputs={'model': 'LogisticRegression',
     'outcome': 'mortality_30d'}, outputs={'auroc': 0.81}.
+    actor: optional dict naming who started the action, e.g.
+    {'kind': 'assistant', 'model': 'claude-opus-5-5'} for a step an AI
+    assistant ran, or {'kind': 'person', 'via': 'web app'}. Left out of the
+    entry when not given, so older entries keep their shape.
     """
     store.session_dir(session_id, create=True)
     path = log_path(session_id)
@@ -125,6 +129,8 @@ def log_action(session_id, action, inputs=None, outputs=None):
             "outputs": outputs or {},
             "prev_hash": line_hash(prev) if prev is not None else "",
         }
+        if actor:
+            entry["actor"] = actor
         line = json.dumps(entry, default=str)
         with open(path, "a", encoding="utf-8", newline="\n") as f:
             if not ends_nl:
