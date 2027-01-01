@@ -422,6 +422,7 @@ def test_logistic_alpha_api_path_uses_alpha_without_c(monkeypatch):
     assert "C" not in cat["LogisticRegression"]["model"]
     assert cat["RidgeLogistic"]["model"]["alpha"] == 1.0
     assert "C" not in cat["RidgeLogistic"]["model"]
+    assert cat["LassoLogistic"]["model"]["solver"] != "liblinear"
     assert cat["RidgeLogistic"]["params"] == {"clf__alpha": [100, 10, 1, 0.1]}
     assert cat["ElasticNetLogistic"]["params"] == {"clf__alpha": [10, 1, 0.1], "clf__l1_ratio": [0.2, 0.5, 0.8]}
 

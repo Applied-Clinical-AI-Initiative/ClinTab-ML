@@ -139,10 +139,10 @@ def model_catalogue(task):
     RandomForestRegressor.
     """
     if task in ("binary", "multiclass"):
-        # liblinear only fits an ovr scheme and raises on n_classes >= 3 in
-        # current sklearn, fall back to saga (also supports l1) there.
-        lasso_solver = "saga" if task == "multiclass" else "liblinear"
-        lasso_max_iter = 3000 if task == "multiclass" else 2000
+        # liblinear only fits an ovr scheme (raising on n_classes >= 3) and was
+        # deprecated in scikit-learn 1.10; use saga there instead.
+        lasso_solver = "saga" if (task == "multiclass" or _LOGREG_ALPHA_API) else "liblinear"
+        lasso_max_iter = 3000 if lasso_solver == "saga" else 2000
         return {
             "LogisticRegression": {
                 # tighter tol than the 1e-4 default: odds ratios then agree
