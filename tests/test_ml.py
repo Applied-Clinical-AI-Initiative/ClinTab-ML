@@ -364,11 +364,15 @@ def test_logistic_regression_is_unpenalized_with_no_grid():
     cfg = ml.model_catalogue("binary")["LogisticRegression"]
     assert cfg["params"] == {}
     clf = cfg["model"]
-    if ml._LOGREG_L1_RATIO_API:
+    if ml._LOGREG_ALPHA_API:
+        assert clf.alpha == 0.0
+        assert ml.model_catalogue("binary")["RidgeLogistic"]["params"] == {"clf__alpha": [100, 10, 1, 0.1]}
+    elif ml._LOGREG_L1_RATIO_API:
         assert clf.C == np.inf
+        assert ml.model_catalogue("binary")["RidgeLogistic"]["params"] == {"clf__C": [0.01, 0.1, 1, 10]}
     else:
         assert clf.penalty is None
-    assert ml.model_catalogue("binary")["RidgeLogistic"]["params"] == {"clf__C": [0.01, 0.1, 1, 10]}
+        assert ml.model_catalogue("binary")["RidgeLogistic"]["params"] == {"clf__C": [0.01, 0.1, 1, 10]}
 
 
 def test_unpenalized_logistic_regression_matches_r_glm():
@@ -395,10 +399,31 @@ def test_logistic_regression_ignores_a_penalty_grid():
     train, val = df.iloc[:120], df.iloc[120:]
     pipe, info = ml.train_one_model("LogisticRegression", train, val, "outcome",
                                     ["age", "sex"], "binary",
-                                    param_grid={"clf__C": [0.01, 0.1]}, do_grid_search=True)
+                                    param_grid={"clf__C": [0.01, 0.1], "clf__alpha": [10, 1]},
+                                    do_grid_search=True)
     assert info["tuned"] is False and info["best_params"] == "default"
-    if ml._LOGREG_L1_RATIO_API:
+    if ml._LOGREG_ALPHA_API:
+        assert pipe.named_steps["clf"].alpha == 0.0
+    elif ml._LOGREG_L1_RATIO_API:
         assert pipe.named_steps["clf"].C == np.inf
+
+
+def test_logistic_alpha_api_path_uses_alpha_without_c(monkeypatch):
+    seen = []
+
+    def fake_lr(**kw):
+        seen.append(kw)
+        return kw
+
+    monkeypatch.setattr(ml, "_LOGREG_ALPHA_API", True)
+    monkeypatch.setattr(ml, "LogisticRegression", fake_lr)
+    cat = ml.model_catalogue("binary")
+    assert cat["LogisticRegression"]["model"]["alpha"] == 0.0
+    assert "C" not in cat["LogisticRegression"]["model"]
+    assert cat["RidgeLogistic"]["model"]["alpha"] == 1.0
+    assert "C" not in cat["RidgeLogistic"]["model"]
+    assert cat["RidgeLogistic"]["params"] == {"clf__alpha": [100, 10, 1, 0.1]}
+    assert cat["ElasticNetLogistic"]["params"] == {"clf__alpha": [10, 1, 0.1], "clf__l1_ratio": [0.2, 0.5, 0.8]}
 
 
 def _deprecations(caught):
