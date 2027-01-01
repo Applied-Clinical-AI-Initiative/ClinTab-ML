@@ -81,6 +81,8 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     host = os.environ.get("HOST", "127.0.0.1")
     app = create_app()
+    local_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    store.set_app_url(f"http://{local_host}:{port}")
     print(f"\n  ClinTAB-ML running at http://{host}:{port}\n")
     # threaded, so the sse training stream doesn't block other requests
     app.run(host=host, port=port, debug=_env_flag("DEBUG"), threaded=True)

@@ -18,6 +18,10 @@ use_model) and the pick is kept for the next start (load_choice).
 import importlib.util
 import json
 import os
+import re
+import shutil
+import sys
+import tempfile
 import threading
 import time
 
@@ -102,6 +106,7 @@ How a piece of work goes:
 3. Write a plan and call propose_plan. Give every predictor an honest available_at: the app refuses predictors known after the prediction time. If the data overview has a data dictionary, pick predictors by group in predictor_groups: the app adds the columns and takes their timing from the dictionary. Leave out columns that aren't in the dictionary unless the user says when they are recorded. Turn the real judgment calls (a column with many missing values, whether to narrow the cohort, which extra models to try) into decisions with two or three options, each with exact edits, and mark the one you recommend. Keep decisions to the few that matter. If propose_plan returns problems, fix them and call it again.
 4. After propose_plan succeeds, tell the user in two to four sentences what the plan does and what they need to decide, then stop. The user reviews the plan on screen and approves it there. You can't approve a plan, and the run tools refuse plans the user hasn't approved.
 5. When a message says a plan was approved and locked, call run_plan with its plan_id, then check_stability, then evaluate_on_test, and then summarize.
+6. When the user asks whether their data, modeling, or clinical question is solid, what is missing for publication, or how a model performs across patient subgroups, call audit_study_quality, get_tripod_report, or check_subgroups (default split: validation; only pass split="test" after evaluate_on_test has already locked the test set).
 
 Defaults when the user has no preference: LogisticRegression as the reference model plus one or two others, a stratified 70/15/15 split, and the Youden threshold. The tools never resample with SMOTE; it usually harms calibration.
 
@@ -255,6 +260,30 @@ TOOLS = [
     {"name": "get_methods_text",
      "description": "The methods paragraph, written from the analysis log by fixed templates.",
      "input_schema": {"type": "object", "properties": {}}},
+    {"name": "get_tripod_report",
+     "description": ("Check what this session's analysis log covers on the TRIPOD+AI reporting "
+                     "guideline and list what is still missing or needs manual review."),
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "audit_study_quality",
+     "description": ("Run a local deterministic study quality audit covering clinical question "
+                     "and leakage timing, sample size (EPP vs Riley minimum) and missingness, "
+                     "validation-vs-test overfitting gap, calibration, stability, and TRIPOD+AI "
+                     "coverage. Works before or after training; never exposes patient rows."),
+     "input_schema": {"type": "object", "properties": {
+         "plan_id": {"type": "string",
+                     "description": "Optional plan id. Defaults to the latest run or active plan."}}}},
+    {"name": "check_subgroups",
+     "description": ("Check a trained model's AUROC, calibration, sensitivity and specificity "
+                     "across subgroups of a clinical column (numeric columns are quartile-binned "
+                     "without exposing min/max). Suppresses any group with <5 patients, events, "
+                     "or non-events. Defaults to validation; split='test' is allowed only after "
+                     "evaluate_on_test has locked the test set."),
+     "input_schema": {"type": "object", "properties": {
+         "plan_id": {"type": "string"},
+         "column": {"type": "string"},
+         "model": {"type": "string"},
+         "split": {"type": "string", "enum": ["validation", "test"]}},
+         "required": ["plan_id", "column"]}},
 ]
 TOOL_LABELS = {
     "get_data_overview": "Summarising the data (no patient rows are shared)",
@@ -264,6 +293,9 @@ TOOL_LABELS = {
     "check_stability": "Checking stability across splits",
     "evaluate_on_test": "Scoring on the test set",
     "get_methods_text": "Writing the methods paragraph",
+    "get_tripod_report": "Checking TRIPOD+AI reporting coverage",
+    "audit_study_quality": "Auditing study quality and calibration",
+    "check_subgroups": "Checking performance across subgroups",
 }
 
 
@@ -376,6 +408,370 @@ def load_choice():
         return
     if choice:
         _configure(choice)
+
+
+def _mcp_client_paths():
+    """Hardcoded per-OS config file paths for supported one-click MCP clients.
+    Never accepts an arbitrary user path."""
+    home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        claude = os.path.join(appdata, "Claude", "claude_desktop_config.json")
+    elif sys.platform == "darwin":
+        claude = os.path.join(home, "Library", "Application Support", "Claude",
+                              "claude_desktop_config.json")
+    else:
+        claude = os.path.join(home, ".config", "Claude", "claude_desktop_config.json")
+    return {
+        "claude_desktop": claude,
+        "antigravity": os.path.join(home, ".gemini", "config", "mcp_config.json"),
+        "claude_code": os.path.join(home, ".claude.json"),
+        "codex": os.path.join(home, ".codex", "config.toml"),
+        "gemini_cli": os.path.join(home, ".gemini", "settings.json"),
+        "cursor": os.path.join(home, ".cursor", "mcp.json"),
+    }
+
+
+def _detect_mcp_clients(paths):
+    """Best-effort check of which external AI apps appear to be installed on
+    this computer, so the UI shows relevant one-click Connect cards first."""
+    home = os.path.expanduser("~")
+    localapp = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    mac = sys.platform == "darwin"
+    win = sys.platform == "win32"
+
+    def any_path(*ps):
+        return any(p and os.path.exists(p) for p in ps)
+
+    return {
+        "claude_desktop": any_path(
+            paths["claude_desktop"], os.path.dirname(paths["claude_desktop"]),
+            "/Applications/Claude.app" if mac else None,
+            os.path.join(localapp, "AnthropicClaude") if win else None,
+        ),
+        "antigravity": any_path(
+            paths["antigravity"], os.path.join(home, ".gemini", "antigravity"),
+            "/Applications/Antigravity.app" if mac else None,
+        ),
+        "claude_code": bool(shutil.which("claude")) or any_path(
+            paths["claude_code"], os.path.join(home, ".claude"),
+        ),
+        "codex": bool(shutil.which("codex")) or any_path(
+            paths["codex"], os.path.join(home, ".codex"),
+            "/Applications/Codex.app" if mac else None,
+        ),
+        "gemini_cli": bool(shutil.which("gemini")) or any_path(paths["gemini_cli"]),
+        "cursor": any_path(
+            paths["cursor"], os.path.join(home, ".cursor"),
+            "/Applications/Cursor.app" if mac else None,
+            os.path.join(localapp, "Programs", "cursor") if win else None,
+        ),
+    }
+
+
+def _codex_toml_block(server):
+    """TOML block for Codex (~/.codex/config.toml)."""
+    args = ", ".join(json.dumps(str(a)) for a in server["args"])
+    env_lines = "\n".join(f"{k} = {json.dumps(str(v))}" for k, v in (server.get("env") or {}).items())
+    return (f"[mcp_servers.clintab]\n"
+            f"command = {json.dumps(str(server['command']))}\n"
+            f"args = [{args}]\n\n"
+            f"[mcp_servers.clintab.env]\n"
+            f"{env_lines}\n")
+
+
+_TOML_HEADER = re.compile(r"^\s*\[+([^\[\]]+?)\]+\s*(?:#.*)?$")
+
+
+def _strip_codex_clintab(raw):
+    """Remove only [mcp_servers.clintab] and [mcp_servers.clintab.*] tables
+    from a TOML file, preserving all other tables and comments."""
+    out, skipping, found = [], False, False
+    for line in raw.splitlines(keepends=True):
+        m = _TOML_HEADER.match(line)
+        if m:
+            hdr = m.group(1).strip()
+            if hdr == "mcp_servers.clintab" or hdr.startswith("mcp_servers.clintab."):
+                skipping = True
+                found = True
+                continue
+            skipping = False
+        if not skipping:
+            out.append(line)
+    cleaned = "".join(out).rstrip()
+    return (cleaned + "\n") if cleaned else "", found
+
+
+def _inspect_codex_toml(path, expected_server):
+    if not path or not os.path.exists(path):
+        return {"config_exists": False, "installed": False, "matches": False, "parse_error": None}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError as e:
+        return {"config_exists": True, "installed": False, "matches": False, "parse_error": str(e)}
+    _, found = _strip_codex_clintab(raw)
+    if not found:
+        return {"config_exists": True, "installed": False, "matches": False, "parse_error": None}
+    expected_block = _codex_toml_block(expected_server).strip()
+    matches = expected_block in raw
+    if not matches:
+        try:
+            import tomllib  # Python 3.11+
+            parsed = tomllib.loads(raw)
+            cur = ((parsed.get("mcp_servers") or {}).get("clintab")) or {}
+            matches = (cur.get("command") == expected_server["command"]
+                       and cur.get("args") == expected_server["args"]
+                       and (cur.get("env") or {}) == expected_server["env"])
+        except Exception:
+            pass
+    return {"config_exists": True, "installed": True, "matches": bool(matches), "parse_error": None}
+
+
+def _inspect_client_config(path, expected_server, fmt="json"):
+    """Read-only check whether 'clintab' is configured in a client's config."""
+    if fmt == "toml":
+        return _inspect_codex_toml(path, expected_server)
+    if not path or not os.path.exists(path):
+        return {"config_exists": False, "installed": False, "matches": False, "parse_error": None}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+        data = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError) as e:
+        return {"config_exists": True, "installed": False, "matches": False, "parse_error": str(e)}
+    if not isinstance(data, dict):
+        return {"config_exists": True, "installed": False, "matches": False,
+                "parse_error": "Config root is not a JSON object."}
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or "clintab" not in servers:
+        return {"config_exists": True, "installed": False, "matches": False, "parse_error": None}
+    return {"config_exists": True, "installed": True,
+            "matches": servers.get("clintab") == expected_server, "parse_error": None}
+
+
+def _write_text_atomic(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".clintab_mcp_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        store.replace_file(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_atomic(path, obj):
+    _write_text_atomic(path, json.dumps(obj, indent=2) + "\n")
+
+
+def mcp_config(app_url=None):
+    """One-click MCP setup state and manual snippets for external AI apps
+    (Claude Desktop, Antigravity, Claude Code, Codex, Gemini CLI, Cursor,
+    ChatGPT / VS Code / Other). All clients talk to the same summary-only
+    stdio server so raw patient rows never leave this machine."""
+    frozen = getattr(sys, "frozen", False)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    data_dir = os.path.dirname(os.path.abspath(store.RUNTIME))
+    url = str(app_url or store.app_url()).rstrip("/")
+    command = os.path.abspath(sys.executable)
+    args = ["--mcp"] if frozen else [os.path.join(repo_root, "clintab_mcp.py")]
+    server = {"command": command, "args": args, "env": {"CLINTAB_HOME": data_dir}}
+    mcp_json = json.dumps({"mcpServers": {"clintab": server}}, indent=2)
+    vscode_json = json.dumps({"servers": {"clintab": {"type": "stdio", **server}}}, indent=2)
+    codex_toml = _codex_toml_block(server).strip()
+    win = sys.platform == "win32"
+    claude_hint = (r"%APPDATA%\Claude\claude_desktop_config.json" if win else
+                   "~/Library/Application Support/Claude/claude_desktop_config.json"
+                   if sys.platform == "darwin" else "~/.config/Claude/claude_desktop_config.json")
+    try:
+        mcp_installed = importlib.util.find_spec("mcp.server.mcpserver") is not None
+    except ModuleNotFoundError:
+        mcp_installed = False
+    python_ok = sys.version_info >= (3, 11)
+    paths = _mcp_client_paths()
+    detected = _detect_mcp_clients(paths)
+
+    def client_entry(cid, label, short, file_hint, note, fmt="json", snippet=None, **extra):
+        path = paths.get(cid)
+        state = _inspect_client_config(path, server, fmt=fmt) if path else {
+            "config_exists": False, "installed": False, "matches": False, "parse_error": None
+        }
+        return {"id": cid, "label": label, "short": short, "file_hint": file_hint,
+                "format": fmt, "can_install": path is not None,
+                "detected": bool(detected.get(cid)), "snippet": snippet or mcp_json,
+                "note": note, **state, **extra}
+
+    clients = [
+        client_entry(
+            "claude_desktop", "Claude Desktop",
+            "Claude subscription · no direct disk access",
+            claude_hint,
+            "Uses your Claude subscription with no API key. Claude Desktop has no direct disk "
+            "access by default, so it can only use ClinTAB-ML's summary-only tools.",
+        ),
+        client_entry(
+            "antigravity", "Antigravity",
+            "Google AI / Gemini subscription · desktop & IDE agent",
+            "~/.gemini/config/mcp_config.json",
+            "Uses your Google AI / Gemini subscription with no API key. Keep raw patient CSVs "
+            "outside the open workspace folder so it only uses ClinTAB-ML's summary tools.",
+        ),
+        client_entry(
+            "claude_code", "Claude Code",
+            "Claude subscription · terminal agent",
+            "~/.claude.json",
+            "Uses your Claude subscription from the terminal. Start Claude Code in an empty "
+            "folder separate from your patient CSVs.",
+        ),
+        client_entry(
+            "codex", "Codex",
+            "ChatGPT / OpenAI subscription · Codex CLI & App",
+            "~/.codex/config.toml",
+            "Uses your ChatGPT/OpenAI account via Codex. Start Codex in an empty folder "
+            "separate from your patient CSVs.",
+            fmt="toml", snippet=codex_toml,
+        ),
+        client_entry(
+            "gemini_cli", "Gemini CLI",
+            "Google AI / Gemini subscription · terminal agent",
+            "~/.gemini/settings.json",
+            "Uses your Google AI / Gemini subscription from the terminal. Start Gemini CLI in "
+            "an empty folder separate from your patient CSVs.",
+        ),
+        client_entry(
+            "cursor", "Cursor",
+            "AI code editor",
+            "~/.cursor/mcp.json",
+            "Connects Cursor to ClinTAB-ML. Keep raw patient CSVs outside the open workspace.",
+        ),
+        client_entry(
+            "other", "ChatGPT / VS Code / Other",
+            "Manual stdio MCP config for any other app",
+            ".vscode/mcp.json or your app's MCP settings",
+            "Works with ChatGPT, VS Code, Windsurf, or any standard stdio MCP app.",
+            alt_label="VS Code (.vscode/mcp.json)",
+            alt_snippet=vscode_json,
+        ),
+    ]
+    # Primary list: show connected or auto-detected apps first; if none detected,
+    # default to Claude Desktop and Antigravity so the view stays calm.
+    any_found = any(c["installed"] or c["detected"] for c in clients if c["can_install"])
+    for c in clients:
+        c["primary"] = bool(c["installed"] or c["detected"]) if any_found else (
+            c["id"] in ("claude_desktop", "antigravity")
+        )
+    return {
+        "mcp_installed": mcp_installed,
+        "python_ok": python_ok,
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "frozen": frozen,
+        "install_cmd": "pip install -r requirements-agent.txt",
+        "app_url": url,
+        "data_dir": data_dir,
+        "server": server,
+        "clients": clients,
+        "mcp_status": store.load_mcp_status(),
+    }
+
+
+def install_mcp(client_id, action="connect", app_url=None):
+    """Safely merge or remove the 'clintab' MCP entry in a supported local AI
+    app's config file (JSON or Codex TOML), creating a .bak backup first.
+    Raises ToolError."""
+    client_id = str(client_id or "").strip()
+    action = str(action or "connect").strip().lower()
+    paths = _mcp_client_paths()
+    if client_id not in paths:
+        raise tools_mod.ToolError(f"Unsupported MCP client {client_id!r}.")
+    if action not in ("connect", "disconnect"):
+        raise tools_mod.ToolError(f"Unsupported action {action!r}; expected connect or disconnect.")
+    path = paths[client_id]
+    cfg = mcp_config(app_url=app_url)
+    expected = cfg["server"]
+    backup = None
+
+    if client_id == "codex":
+        raw = ""
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    raw = fh.read()
+            except OSError as e:
+                raise tools_mod.ToolError(f"Could not read {path}: {e}")
+            backup = path + ".bak"
+            _write_text_atomic(backup, raw)
+        elif action == "disconnect":
+            return {"ok": True, "client": client_id, "action": action, "changed": False,
+                    "path": path, "backup": None, "config": cfg}
+        cleaned, found = _strip_codex_clintab(raw)
+        if action == "connect":
+            block = _codex_toml_block(expected)
+            updated = (cleaned.rstrip() + "\n\n" + block) if cleaned.strip() else block
+            changed = updated != raw
+            if changed:
+                _write_text_atomic(path, updated)
+        else:
+            changed = found
+            if changed:
+                _write_text_atomic(path, cleaned)
+        return {"ok": True, "client": client_id, "action": action, "changed": changed,
+                "path": path, "backup": backup, "config": mcp_config(app_url=app_url)}
+
+    data = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError as e:
+            raise tools_mod.ToolError(f"Could not read {path}: {e}")
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except ValueError as e:
+            raise tools_mod.ToolError(
+                f"Existing config at {path} is not valid JSON ({e}). Fix it first so "
+                "ClinTAB-ML does not overwrite your settings."
+            )
+        if not isinstance(parsed, dict):
+            raise tools_mod.ToolError(
+                f"Existing config at {path} must be a JSON object, not {type(parsed).__name__}."
+            )
+        data = parsed
+        backup = path + ".bak"
+        _write_text_atomic(backup, raw)
+    elif action == "disconnect":
+        return {"ok": True, "client": client_id, "action": action, "changed": False,
+                "path": path, "backup": None, "config": cfg}
+
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        raise tools_mod.ToolError(
+            f"'mcpServers' in {path} is not a JSON object, so ClinTAB-ML refused to edit it."
+        )
+
+    changed = False
+    if action == "connect":
+        if servers.get("clintab") != expected:
+            servers["clintab"] = expected
+            data["mcpServers"] = servers
+            _write_json_atomic(path, data)
+            changed = True
+    else:
+        if "clintab" in servers:
+            del servers["clintab"]
+            data["mcpServers"] = servers
+            _write_json_atomic(path, data)
+            changed = True
+
+    return {"ok": True, "client": client_id, "action": action, "changed": changed,
+            "path": path, "backup": backup, "config": mcp_config(app_url=app_url)}
 
 
 def make_client():
@@ -607,6 +1003,15 @@ def _dispatch(sid, name, args, progress):
         return tools_mod.evaluate_on_test(sid, need("plan_id"), actor=actor)
     if name == "get_methods_text":
         return tools_mod.get_methods_text(sid)
+    if name == "get_tripod_report":
+        return tools_mod.get_tripod_report(sid)
+    if name == "audit_study_quality":
+        return tools_mod.audit_study_quality(sid, plan_id=args.get("plan_id"))
+    if name == "check_subgroups":
+        return tools_mod.check_subgroups(
+            sid, need("plan_id"), need("column"),
+            model=args.get("model"), split=args.get("split") or "validation", actor=actor,
+        )
     raise tools_mod.ToolError(f"There is no tool called {name}.")
 
 

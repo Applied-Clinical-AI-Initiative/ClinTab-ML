@@ -215,12 +215,67 @@ def _turn(sid, emit, body):
     return None
 
 
+_NEW_PLAN_RE = re.compile(
+    r"\b(?:new plan|start over|different outcome|instead predict|predict a different|rebuild|retrain)\b",
+    re.I,
+)
+_SUBGROUP_RE = re.compile(r"\b(?:subgroup|subgroups|stratify|breakdown|by|across|disparit|fairness)\b", re.I)
+_TRIPOD_RE = re.compile(r"\b(?:tripod|publish|publication|checklist|reporting|methods|missing)\b", re.I)
+
+
+def _match_subgroup_column(sid, text, outcome):
+    """Find a dataset column explicitly named in a follow-up subgroup request."""
+    if not _SUBGROUP_RE.search(text or ""):
+        return None
+    try:
+        import pandas as pd
+        from clintab import store
+        cols = list(pd.read_csv(store.session_path(sid, "val.csv"), nrows=0).columns)
+    except Exception:
+        return None
+    low = (text or "").lower()
+    for c in sorted(cols, key=len, reverse=True):
+        if c == outcome:
+            continue
+        if re.search(rf"\b{re.escape(c.lower())}\b", low):
+            return c
+    return None
+
+
+def _followup(sid, client, request, ran_plan, show):
+    """Answer a post-run follow-up question in scripted mode using local
+    audit, TRIPOD+AI, and (if requested) subgroup tools instead of restarting
+    plan creation from scratch."""
+    pid = ran_plan["id"]
+    outcome = (ran_plan.get("final_plan") or ran_plan.get("plan") or {}).get("outcome")
+    gathered = {}
+    col = _match_subgroup_column(sid, request, outcome)
+    if col:
+        sp = "test" if ran_plan.get("test") and "validation" not in request.lower() else "validation"
+        sub, err = agent.call_tool(sid, "check_subgroups",
+                                   {"plan_id": pid, "column": col, "split": sp}, show)
+        gathered["check_subgroups"] = sub if err is None else {"error": err}
+    audit, err = agent.call_tool(sid, "audit_study_quality", {"plan_id": pid}, show)
+    gathered["audit_study_quality"] = audit if err is None else {"error": err}
+    if _TRIPOD_RE.search(request) or not col:
+        trip, terr = agent.call_tool(sid, "get_tripod_report", {}, show)
+        gathered["get_tripod_report"] = trip if terr is None else {"error": terr}
+    _say(sid, client, [{"role": "user", "content": (
+        f"My follow-up question about completed plan {pid}: {request}\n\n"
+        "ClinTAB-ML ran these local read-only checks. Their results, as JSON:\n"
+        + "\n".join(f"{k}: {_as_text(v)}" for k, v in gathered.items())
+        + f"\n\nAnswer my question plainly and briefly using only the facts above. "
+          f"Plain text, no JSON.\n\n{REPORTING}")}], show)
+    return pid
+
+
 # ---------------------------------------------------------------------------
 # phase 1: from the user's request to a plan waiting for approval
 # ---------------------------------------------------------------------------
 def propose(sid, text, emit, client=None):
-    """The user's request to a plan on screen. Returns the plan id, or None
-    if no plan passed the checks."""
+    """The user's request to a plan on screen (or a post-run follow-up answer
+    when a locked plan has already run). Returns the plan id, or None if no
+    plan passed the checks."""
     request = str(text or "").strip()
 
     def body(show):
@@ -228,6 +283,10 @@ def propose(sid, text, emit, client=None):
         client = client or agent.make_client()
         asked = any(ev.get("clarify") for ev in agent.load_display(sid))
         show({"event": "user", "text": request})
+        ran = [r for r in plan_mod.list_plans(sid) if r.get("run")]
+        if ran and not _NEW_PLAN_RE.search(request):
+            latest = max(ran, key=lambda r: r["run"].get("at") or 0)
+            return _followup(sid, client, request, latest, show)
         overview, err = agent.call_tool(sid, "get_data_overview", {}, show)
         if err:
             return None

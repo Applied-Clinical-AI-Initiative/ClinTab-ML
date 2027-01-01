@@ -176,6 +176,7 @@ def _write_instance(store, url):
     try:
         with open(_instance_file(store), "w") as f:
             json.dump({"url": url, "pid": os.getpid()}, f)
+        store.set_app_url(url)
     except OSError:
         traceback.print_exc()
 
@@ -444,12 +445,27 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=0, help=f"port to use (default {DEFAULT_PORT}, or any free one)")
     parser.add_argument("--self-test", action="store_true", help="run one analysis end to end and exit")
     parser.add_argument("--gui-smoke", action="store_true", help="open the window, wait for the server, close and exit")
+    parser.add_argument("--mcp", action="store_true", help="run the MCP stdio server (for Claude Desktop, Gemini, Cursor, VS Code)")
     # macos passes a -psn_ argument to apps opened from finder
     args, _unknown = parser.parse_known_args(argv)
     if args.gui_smoke:
         args.no_browser = True
 
     home = _setup_environment(args.self_test or args.gui_smoke)
+    if args.mcp:
+        # MCP speaks JSON-RPC over stdout, so never redirect or print to stdout here
+        from clintab import store
+        store.ensure_dirs()
+        try:
+            import clintab_mcp
+        except ImportError as e:
+            sys.stderr.write(
+                f"ClinTAB-ML MCP server needs the mcp package (Python 3.11+): {e}\n"
+                "Install it with: pip install -r requirements-agent.txt\n"
+            )
+            return 1
+        clintab_mcp.run()
+        return 0
     log_path = _start_log(home)
     from clintab import __version__, store         # light, after clintab_home is set
 

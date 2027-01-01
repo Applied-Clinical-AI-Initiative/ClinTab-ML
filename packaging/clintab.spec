@@ -23,10 +23,10 @@ datas = [
     (os.path.join(ROOT, "LICENSE"), "."),
 ]
 datas += collect_data_files("lifelines")
-for pkg in ("scikit-learn", "imbalanced-learn", "lifelines", "statsmodels", "pandas", "numpy", "scipy", "flask"):
+for pkg in ("scikit-learn", "imbalanced-learn", "lifelines", "statsmodels", "pandas", "numpy", "scipy", "flask", "mcp"):
     datas += copy_metadata(pkg)
 
-hiddenimports = collect_submodules("imblearn") + collect_submodules("lifelines")
+hiddenimports = ["clintab_mcp"] + collect_submodules("imblearn") + collect_submodules("lifelines") + collect_submodules("mcp")
 
 a = Analysis(
     [os.path.join(ROOT, "clintab_desktop.py")],

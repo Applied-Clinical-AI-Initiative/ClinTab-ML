@@ -33,12 +33,15 @@ from clintab import ml
 from clintab import plan as plan_mod
 from clintab import stats
 from clintab import store
+from clintab import tripod_report as tripod_mod
 from clintab import validation
 from clintab import workflow
 
 SMALL_CELL = 5
 TOP_LEVELS = 10
 MAX_LEVELS = 50             # more distinct values than this: no values are named
+MAX_SUBGROUPS = 20          # categorical columns with more values than this are rejected
+SUBGROUP_SPREAD_WARN = 0.10 # worst-vs-best subgroup AUROC gap above this is flagged
 # quick to fit, so the stability check can afford more repeats
 FAST_MODELS = {"LogisticRegression", "RidgeLogistic", "LassoLogistic", "NaiveBayes",
                "DecisionTree", "KNN", "LinearRegression", "Ridge", "Lasso", "ElasticNet"}
@@ -668,3 +671,543 @@ def get_methods_text(sid):
     return {"for_assistant": {"methods_text": text},
             "for_user": {"kind": "methods", "text": text,
                          "summary": "Wrote the methods paragraph from the analysis log."}}
+
+
+# ===========================================================================
+# post-analysis critique: TRIPOD+AI coverage, study quality audit, subgroups
+# ===========================================================================
+def get_tripod_report(sid):
+    """Summary of what this session's analysis log covers on TRIPOD+AI
+    (Collins et al., BMJ 2024) and what is still missing."""
+    _session_check(sid)
+    rep = tripod_mod.generate_tripod_report(sid)
+    items = rep.get("items") or []
+    summary = rep.get("summary") or {}
+    by_status = lambda st: [
+        {"id": i["id"], "section": i["section"], "description": i["description"], "note": i["note"]}
+        for i in items if i.get("status") == st
+    ]
+    missing = by_status("not_found")
+    found = by_status("found")
+    manual = by_status("manual_review")
+    na = by_status("not_applicable")
+    facts = {
+        "summary": summary,
+        "missing_items": missing,
+        "found_items": found,
+        "manual_review_items": manual,
+        "not_applicable_items": na,
+        "disclaimer": rep.get("disclaimer", ""),
+    }
+    summary_text = (
+        f"TRIPOD+AI: {summary.get('found', 0)} logged, "
+        f"{summary.get('not_found', 0)} missing, "
+        f"{summary.get('manual_review', 0)} manual review."
+    )
+    display = {
+        "kind": "tripod",
+        "counts": summary,
+        "missing_items": missing,
+        "manual_review_count": len(manual),
+        "summary": summary_text,
+    }
+    return {"for_assistant": facts, "for_user": display}
+
+
+def _latest_plan_for_audit(sid, plan_id=None):
+    if plan_id:
+        return _plan_record(sid, plan_id, need_locked=False)
+    plans = plan_mod.list_plans(sid)
+    if not plans:
+        return None
+    ran = [r for r in plans if r.get("run")]
+    if ran:
+        return max(ran, key=lambda r: r["run"].get("at") or 0)
+    active = [r for r in plans if r.get("status") in ("locked", "awaiting_approval")]
+    return active[-1] if active else plans[-1]
+
+
+def _pick_best_model_entry(models, task, metric_key="validation"):
+    valid = [m for m in (models or []) if isinstance(m, dict) and not m.get("error") and isinstance(m.get(metric_key), dict)]
+    if not valid:
+        return None
+    if task == "binary":
+        key_fn = lambda m: (m[metric_key].get("AUROC") is not None, m[metric_key].get("AUROC") or -1.0)
+    elif task == "continuous":
+        key_fn = lambda m: (m[metric_key].get("R2") is not None, m[metric_key].get("R2") or -1e9)
+    else:
+        key_fn = lambda m: (m[metric_key].get("MacroF1") is not None, m[metric_key].get("MacroF1") or -1.0)
+    return max(valid, key=key_fn)
+
+
+def audit_study_quality(sid, plan_id=None):
+    """Deterministic local study quality audit covering clinical question &
+    leakage timing, data & sample size (EPP vs Riley minimum, missingness),
+    model performance & calibration (validation-vs-test gap, stability), and
+    TRIPOD+AI coverage. Works before or after training; never exposes rows."""
+    _session_check(sid)
+    rec = _latest_plan_for_audit(sid, plan_id=plan_id)
+    p = (rec.get("final_plan") or rec.get("plan")) if rec else None
+    facts_p = (rec.get("facts") or {}) if rec else {}
+    tripod = tripod_mod.generate_tripod_report(sid)
+    t_sum = tripod.get("summary") or {}
+    t_items = tripod.get("items") or []
+    t_by_id = {i["id"]: i for i in t_items}
+    t_missing = [i for i in t_items if i.get("status") == "not_found"]
+
+    df_raw = pd.read_csv(store.session_path(sid, "raw.csv"))
+    df_c = df_raw
+    if p and p.get("cohort_filters"):
+        try:
+            df_c, _ = cohort_mod.apply_filters(df_raw, p["cohort_filters"])
+        except Exception:
+            df_c = df_raw
+
+    next_steps = []
+    domains = []
+    highlights = {}
+
+    # 1. Clinical question & leakage (PROBAST-style)
+    cq_status = "sound"
+    cq_notes = []
+    if p:
+        timing_rank = {t: i for i, t in enumerate(plan_mod.TIMING)}
+        pt = p.get("prediction_time") or ""
+        pt_rank = timing_rank.get(pt, 99)
+        if pt in ("baseline", "pre_procedure"):
+            cq_notes.append(f"Prediction timing ({pt.replace('_', ' ')}) is actionable before treatment/procedure.")
+        elif pt:
+            cq_notes.append(f"Prediction timing is {pt.replace('_', ' ')}; confirm this gives enough time to act clinically.")
+            cq_status = "caution"
+        late = [x["column"] for x in (p.get("predictors") or [])
+                if timing_rank.get(x.get("available_at"), 99) > pt_rank]
+        if late:
+            cq_notes.append(f"Timing leak risk: {', '.join(late)} recorded after {pt}.")
+            cq_status = "concern"
+        else:
+            cq_notes.append("All selected predictors are marked available at or before prediction time.")
+        prev = facts_p.get("prevalence")
+        if isinstance(prev, (int, float)):
+            if prev < 0.02 or prev > 0.98:
+                cq_notes.append(f"Outcome rate is extreme ({round(prev * 100, 1)}%), which makes calibration and thresholds harder to estimate.")
+                if cq_status == "sound":
+                    cq_status = "caution"
+            elif prev < 0.05 or prev > 0.95:
+                cq_notes.append(f"Outcome rate is relatively low/imbalanced ({round(prev * 100, 1)}%); check precision-recall and calibration carefully.")
+        ext = t_by_id.get("external_validation")
+        if ext and ext.get("status") != "found":
+            cq_notes.append("Internal validation only so far; external validation is needed before clinical use.")
+    else:
+        cq_status = "caution"
+        cq_notes.append("No analysis plan proposed yet. Define the outcome, prediction time, and pre-specified predictors first.")
+        next_steps.append("Propose and lock an analysis plan before modeling.")
+    domains.append({"id": "clinical_question", "title": "Clinical Question & Leakage",
+                    "status": cq_status, "findings": cq_notes})
+
+    # 2. Data & sample size
+    ds_status = "sound"
+    ds_notes = []
+    pct_miss = stats.missing_percentages(df_c)
+    if p:
+        n_pat = facts_p.get("n_patients") or len(df_c)
+        n_tr = facts_p.get("training_patients")
+        n_ev = facts_p.get("training_events")
+        epp = facts_p.get("events_per_parameter")
+        riley = facts_p.get("riley_min_patients")
+        if isinstance(epp, (int, float)) and isinstance(riley, (int, float)):
+            riley_ok = isinstance(n_tr, (int, float)) and n_tr >= riley
+            highlights["epp"] = _r(epp, 1)
+            highlights["riley_min"] = int(riley)
+            highlights["riley_ok"] = bool(riley_ok)
+            if not riley_ok or epp < 10:
+                ds_status = "concern"
+                ds_notes.append(
+                    f"Underpowered sample size: {epp} EPP ({n_ev} training events; Riley minimum is {int(riley):,} training patients). "
+                    "Consider fewer predictors or stronger regularization."
+                )
+                next_steps.append("Reduce candidate predictors or collect more events to meet Riley's minimum sample size.")
+            elif epp < 20:
+                ds_status = "caution"
+                ds_notes.append(f"Borderline sample size: {epp} EPP ({n_ev} training events; meets Riley minimum {int(riley):,}).")
+            else:
+                ds_notes.append(f"Adequate sample size: {epp} EPP ({n_ev} training events; exceeds Riley minimum of {int(riley):,}).")
+        else:
+            ds_notes.append(f"Cohort size: {int(n_pat):,} patients across {len(p.get('predictors') or [])} predictors.")
+
+        miss_cfg = p.get("missing") or {}
+        pred_cols = [x["column"] for x in (p.get("predictors") or [])]
+        heavy = [(c, round(pct_miss[c], 1)) for c in pred_cols if pct_miss.get(c, 0) >= 20]
+        if heavy:
+            parts = []
+            for c, mp in heavy:
+                how = miss_cfg.get(c, "impute")
+                if how == "impute_indicator":
+                    parts.append(f"{c} ({mp}% missing, handled with missingness indicator)")
+                else:
+                    parts.append(f"{c} ({mp}% missing, {how} without missingness indicator)")
+                    if ds_status == "sound":
+                        ds_status = "caution"
+                    next_steps.append(f"Check whether missingness in {c} ({mp}%) is informative; impute_indicator adds a 0/1 flag.")
+            ds_notes.append("High missingness predictors: " + "; ".join(parts) + ".")
+        else:
+            ds_notes.append("No included predictor has >=20% missing data.")
+
+        if any(e.get("inputs", {}).get("smote") for e in analysis_log.read_log(sid) if e.get("action") == "train_model"):
+            if ds_status == "sound":
+                ds_status = "caution"
+            ds_notes.append("SMOTE resampling was used; check calibration closely since resampling often distorts predicted probabilities.")
+    else:
+        n_rows = len(df_raw)
+        heavy_all = sorted([(c, round(v, 1)) for c, v in pct_miss.items() if v >= 20], key=lambda x: -x[1])
+        ds_notes.append(f"Dataset has {n_rows:,} rows and {df_raw.shape[1]} columns.")
+        if n_rows < 200:
+            ds_status = "caution"
+            ds_notes.append("Small overall dataset (<200 rows); keep candidate predictors compact.")
+        if heavy_all:
+            ds_notes.append(f"{len(heavy_all)} column(s) have >=20% missingness (highest: {heavy_all[0][0]} at {heavy_all[0][1]}%).")
+    domains.append({"id": "data_sample_size", "title": "Data & Sample Size",
+                    "status": ds_status, "findings": ds_notes})
+
+    # 3. Model performance & calibration
+    mq_status = "not_run"
+    mq_notes = []
+    run = (rec.get("run") or {}) if rec else {}
+    test_rec = (rec.get("test") or {}) if rec else {}
+    stab_rec = (rec.get("stability") or {}) if rec else {}
+    if run:
+        mq_status = "sound"
+        rf = run.get("for_assistant") or {}
+        task = rf.get("task") or "binary"
+        if run.get("split_id") and run["split_id"] != _split_id(sid):
+            mq_status = "concern"
+            mq_notes.append("The dataset was re-split after this plan ran; models no longer match the current partitions.")
+            next_steps.append("Re-propose and re-run the plan on the current data split.")
+        val_models = rf.get("models") or []
+        test_models = (test_rec.get("for_assistant") or {}).get("models") or []
+        best_test = _pick_best_model_entry(test_models, task, "test") if test_models else None
+        best_val = _pick_best_model_entry(val_models, task, "validation")
+        ref = best_test or best_val
+        ref_key = "test" if best_test else "validation"
+        if ref and task == "binary":
+            m = ref[ref_key]
+            auroc = m.get("AUROC")
+            slope = m.get("CalibrationSlope")
+            oe = m.get("OE_ratio")
+            highlights["best_model"] = ref["model"]
+            highlights["eval_split"] = ref_key
+            highlights["auroc"] = _r(auroc, 3)
+            highlights["cal_slope"] = _r(slope, 2)
+            highlights["oe_ratio"] = _r(oe, 2)
+            if best_test:
+                matching_val = next((x for x in val_models if x.get("model") == best_test["model"]), None)
+                val_auc = (matching_val or {}).get("validation", {}).get("AUROC")
+                if isinstance(auroc, (int, float)) and isinstance(val_auc, (int, float)):
+                    gap = round(val_auc - auroc, 4)
+                    highlights["val_auroc"] = _r(val_auc, 3)
+                    highlights["test_auroc"] = _r(auroc, 3)
+                    highlights["auroc_gap"] = _r(gap, 3)
+                    if gap > 0.05:
+                        mq_status = "concern"
+                        mq_notes.append(f"{ref['model']} test AUROC ({auroc:.3f}) dropped {gap:.3f} below validation ({val_auc:.3f}), suggesting overfitting.")
+                    elif gap > 0.03:
+                        if mq_status == "sound":
+                            mq_status = "caution"
+                        mq_notes.append(f"{ref['model']} test AUROC ({auroc:.3f}) was {gap:.3f} lower than validation ({val_auc:.3f}).")
+                    else:
+                        mq_notes.append(f"{ref['model']} test AUROC {auroc:.3f} tracks validation {val_auc:.3f} closely (gap {gap:+.3f}, low overfitting).")
+                elif isinstance(auroc, (int, float)):
+                    mq_notes.append(f"Best model on test set: {ref['model']} (AUROC {auroc:.3f}).")
+            elif isinstance(auroc, (int, float)):
+                mq_notes.append(f"Best validation model: {ref['model']} (AUROC {auroc:.3f}; validation numbers run slightly optimistic until scored on test).")
+                next_steps.append("Evaluate the locked plan once on the held-out test set.")
+
+            cal_issues = []
+            if isinstance(slope, (int, float)):
+                if slope < 0.70 or slope > 1.30:
+                    mq_status = "concern"
+                    cal_issues.append(f"calibration slope {slope:.2f} (strong miscalibration)")
+                elif slope < 0.85 or slope > 1.15:
+                    if mq_status == "sound":
+                        mq_status = "caution"
+                    cal_issues.append(f"calibration slope {slope:.2f} (mildly off 1.0)")
+            if isinstance(oe, (int, float)) and (oe < 0.85 or oe > 1.15):
+                if mq_status == "sound":
+                    mq_status = "caution"
+                cal_issues.append(f"O:E ratio {oe:.2f}")
+            if cal_issues:
+                mq_notes.append("Calibration check (" + ref_key + "): " + "; ".join(cal_issues) + ".")
+            elif isinstance(slope, (int, float)) and isinstance(oe, (int, float)):
+                mq_notes.append(f"Calibration looks solid on {ref_key} (slope {slope:.2f}, O:E {oe:.2f}).")
+
+            sc = (p or {}).get("success_criteria") or {}
+            if isinstance(sc.get("min_auroc"), (int, float)) and isinstance(auroc, (int, float)) and auroc < sc["min_auroc"]:
+                if mq_status == "sound":
+                    mq_status = "caution"
+                mq_notes.append(f"AUROC ({auroc:.3f}) is below the pre-specified target of {sc['min_auroc']}.")
+        elif ref:
+            highlights["best_model"] = ref["model"]
+            highlights["eval_split"] = ref_key
+            mq_notes.append(f"Best model on {ref_key}: {ref['model']}.")
+            if not best_test:
+                next_steps.append("Evaluate the locked plan once on the held-out test set.")
+
+        if stab_rec:
+            sf = stab_rec.get("for_assistant") or {}
+            if sf.get("status") == "warn":
+                if mq_status == "sound":
+                    mq_status = "caution"
+                mq_notes.append(sf.get("verdict") or "Performance varied noticeably across random splits.")
+            else:
+                mq_notes.append(sf.get("verdict") or "Performance was stable across random splits.")
+        else:
+            if mq_status == "sound":
+                mq_status = "caution"
+            mq_notes.append("Split stability has not been checked yet.")
+            next_steps.append("Run check_stability to verify performance doesn't depend on one lucky split.")
+    else:
+        mq_notes.append("No models have been trained under this plan yet.")
+        if rec and rec.get("status") == "awaiting_approval":
+            next_steps.append("Approve and lock the plan on the Assistant tab, then run it.")
+        elif rec and rec.get("status") == "locked":
+            next_steps.append(f"Run locked plan {rec['id']} to train and validate the models.")
+    domains.append({"id": "model_quality", "title": "Model Performance & Calibration",
+                    "status": mq_status, "findings": mq_notes})
+
+    # 4. TRIPOD+AI reporting coverage
+    logged_denom = int(t_sum.get("found", 0)) + int(t_sum.get("not_found", 0))
+    t_status = "sound" if t_sum.get("not_found", 0) == 0 else "caution"
+    t_notes = [f"{t_sum.get('found', 0)} of {logged_denom} log-verifiable TRIPOD+AI items have evidence in this session."]
+    if t_missing:
+        names = [i["id"].replace("_", " ") for i in t_missing[:4]]
+        more = f" (+{len(t_missing) - 4} more)" if len(t_missing) > 4 else ""
+        t_notes.append(f"Not yet logged: {', '.join(names)}{more}.")
+    if t_sum.get("manual_review"):
+        t_notes.append(f"{t_sum['manual_review']} narrative items (limitations, generalizability, COI) require manual review in Reports.")
+    highlights["tripod_found"] = int(t_sum.get("found", 0))
+    highlights["tripod_logged_total"] = logged_denom
+    highlights["tripod_missing"] = int(t_sum.get("not_found", 0))
+    domains.append({"id": "reporting_coverage", "title": "TRIPOD+AI Coverage",
+                    "status": t_status, "findings": t_notes})
+
+    if run and not any(e.get("action") == "subgroup_check" for e in analysis_log.read_log(sid)):
+        next_steps.append("Check subgroup performance (for example by sex or clinical subgroup) to verify consistency.")
+    if t_by_id.get("external_validation", {}).get("status") != "found":
+        next_steps.append("Plan external validation on a separate cohort or time period before clinical deployment.")
+
+    # Deduplicate next_steps preserving order
+    seen_ns = set()
+    clean_steps = []
+    for s in next_steps:
+        if s not in seen_ns:
+            seen_ns.add(s)
+            clean_steps.append(s)
+
+    evaluated = [d["status"] for d in domains if d["status"] != "not_run"]
+    if "concern" in evaluated:
+        overall, overall_label = "concern", "Issues to address"
+    elif "caution" in evaluated:
+        overall, overall_label = "caution", "Mostly solid, review items"
+    else:
+        overall, overall_label = "sound", "Solid internal study"
+    if not run and overall != "concern":
+        overall_label = "Pre-training review"
+
+    facts = {
+        "plan_id": rec["id"] if rec else None,
+        "plan_title": p.get("title") if p else None,
+        "plan_status": rec.get("status") if rec else None,
+        "overall": overall,
+        "overall_label": overall_label,
+        "highlights": highlights,
+        "domains": domains,
+        "next_steps": clean_steps[:5],
+    }
+    display = {
+        "kind": "audit",
+        **facts,
+        "summary": f"Study quality audit: {overall_label}.",
+    }
+    return {"for_assistant": facts, "for_user": display}
+
+
+def _subgroup_bins(series):
+    """Split a column into subgroup labels (and a boolean mask per group).
+    Continuous columns with >8 distinct numeric values are quartile-binned
+    using rounded interior cutpoints only (never exposing sample min/max)."""
+    non_null = series.dropna()
+    if not len(non_null):
+        raise ToolError("That column has no non-missing values in this split.")
+    if pd.api.types.is_numeric_dtype(series) and non_null.nunique() > 8:
+        q = np.unique(np.quantile(non_null.astype(float), [0.25, 0.5, 0.75]))
+        if len(q) == 0:
+            raise ToolError("That numeric column doesn't vary enough to form subgroups.")
+        # Round interior cutpoints gently so labels read cleanly and never pin exact extremes
+        def _fmt_cut(v):
+            return str(int(round(v))) if abs(v) >= 10 else str(round(float(v), 2))
+        edges = [-np.inf, *[float(x) for x in q], np.inf]
+        labels = []
+        for i in range(len(edges) - 1):
+            lo, hi = edges[i], edges[i + 1]
+            if np.isneginf(lo):
+                labels.append(f"<= {_fmt_cut(hi)}")
+            elif np.isposinf(hi):
+                labels.append(f"> {_fmt_cut(lo)}")
+            else:
+                labels.append(f"{_fmt_cut(lo)} to {_fmt_cut(hi)}")
+        binned = pd.cut(series.astype(float), bins=edges, labels=labels, include_lowest=True)
+        groups = [(lbl, binned == lbl) for lbl in labels]
+        return groups, True
+
+    s_str = series.astype(str)
+    cats = sorted(non_null.astype(str).unique().tolist())
+    if len(cats) > MAX_SUBGROUPS:
+        raise ToolError(
+            f"That column has {len(cats)} distinct categories (max {MAX_SUBGROUPS} for subgroup checks). "
+            "Use a clinical grouping column with fewer categories."
+        )
+    groups = [(c, series.notna() & (s_str == c)) for c in cats]
+    if int(series.isna().sum()) >= SMALL_CELL:
+        groups.append(("Missing", series.isna()))
+    return groups, False
+
+
+def check_subgroups(sid, plan_id, column, model=None, split="validation", actor=None):
+    """Evaluate one trained model of a run plan across subgroups of a column.
+    Strictly suppresses any subgroup with fewer than SMALL_CELL patients (or
+    fewer than SMALL_CELL events/non-events for binary outcomes), rejects
+    identifier/free-text columns, and blocks split='test' until the test set
+    has already been locked via evaluate_on_test."""
+    _session_check(sid)
+    rec = _plan_record(sid, plan_id)
+    runs = _saved_models(sid, rec)
+    split = str(split or "validation").strip().lower()
+    if split not in ("validation", "test"):
+        raise ToolError("split must be 'validation' or 'test'.")
+    if split == "test" and not rec.get("test"):
+        raise ToolError(
+            f"Plan {plan_id} hasn't been evaluated on the test set yet. "
+            "Run evaluate_on_test first, or use split='validation' to check subgroups without peeking at the test set."
+        )
+
+    pick = next((m for m in runs if m["model"] == model), None) if model else None
+    if model and pick is None:
+        raise ToolError(f"{model} is not one of this plan's models: {[m['model'] for m in runs]}")
+    pick = pick or next((m for m in runs if m["model"] == "LogisticRegression"), runs[0])
+    model_name, saved = pick["model"], pick["saved_as"]
+    mdl = workflow.load_model(saved)
+    pipe, feats, outcome, task = mdl["pipe"], mdl["feat_cols"], mdl["outcome"], mdl["task"]
+    threshold = float(mdl.get("threshold", 0.5))
+    classes = mdl.get("classes")
+
+    col = str(column or "").strip()
+    csv_name = "test.csv" if split == "test" else "val.csv"
+    df = pd.read_csv(store.session_path(sid, csv_name))
+    if col not in df.columns:
+        raise ToolError(f"Column '{col}' is not in the {split} dataset.")
+    if col == outcome:
+        raise ToolError("Cannot group subgroups by the outcome column itself.")
+
+    dic = dictionary_mod.load(sid) or {}
+    dic_entry = (dic.get("columns") or {}).get(col)
+    meta = store.load_meta(sid) or {}
+    col_type = (meta.get("coltypes") or {}).get(col)
+    if col_type == "date":
+        raise ToolError(f"Column '{col}' is a date column; pick a categorical or numeric subgroup variable.")
+    if _is_identifier_col(df[col], dic_entry):
+        raise ToolError(f"Column '{col}' looks like an identifier or free-text field and can't be used for subgroup checks.")
+
+    groups, binned = _subgroup_bins(df[col])
+    rows = []
+    aucs = []
+    n_rare_groups = 0
+    for label, mask in groups:
+        sub = df[mask & df[outcome].notna()]
+        n = int(len(sub))
+        if n < SMALL_CELL:
+            if binned:
+                rows.append({
+                    "group": label, "n": f"<{SMALL_CELL}", "suppressed": True,
+                    "reason": f"Fewer than {SMALL_CELL} patients.",
+                })
+            else:
+                n_rare_groups += 1
+            continue
+        if task == "binary":
+            y_enc, _ = ml.encode_outcome(sub[outcome], task, classes)
+            y_arr = np.asarray(y_enc, dtype=float)
+            valid_y = y_arr[~np.isnan(y_arr)].astype(int)
+            events = int(valid_y.sum())
+            non_events = int(len(valid_y) - events)
+            if events < SMALL_CELL or non_events < SMALL_CELL:
+                rows.append({
+                    "group": label, "n": n, "events": None,
+                    "suppressed": True,
+                    "reason": f"Fewer than {SMALL_CELL} events or non-events.",
+                })
+                continue
+            m, _ = ml.evaluate(pipe, sub, outcome, feats, task, threshold=threshold,
+                               classes=classes, with_ci=True)
+            cm = _compact(m, task)
+            if cm.get("AUROC") is not None:
+                aucs.append((label, cm["AUROC"]))
+            rows.append({
+                "group": label, "n": n, "events": events,
+                "event_rate": _r(events / n, 4), "suppressed": False,
+                "metrics": cm,
+            })
+        else:
+            m, _ = ml.evaluate(pipe, sub, outcome, feats, task, threshold=threshold,
+                               classes=classes, with_ci=False)
+            rows.append({
+                "group": label, "n": n, "suppressed": False,
+                "metrics": _compact(m, task),
+            })
+    if n_rare_groups:
+        rows.append({
+            "group": f"Other ({n_rare_groups} small {'category' if n_rare_groups == 1 else 'categories'})",
+            "n": f"<{SMALL_CELL} each", "suppressed": True,
+            "reason": f"Hidden because each category had fewer than {SMALL_CELL} patients.",
+        })
+
+    spread = None
+    status = "info"
+    verdict = "Subgroup metrics computed."
+    if task == "binary" and len(aucs) >= 2:
+        lo_g, lo_v = min(aucs, key=lambda x: x[1])
+        hi_g, hi_v = max(aucs, key=lambda x: x[1])
+        spread = _r(hi_v - lo_v, 4)
+        if spread is not None and spread > SUBGROUP_SPREAD_WARN:
+            status = "warn"
+            verdict = (
+                f"AUROC varied across {col} subgroups by {spread:.3f} "
+                f"(highest: {hi_g} at {hi_v:.3f}, lowest: {lo_g} at {lo_v:.3f}). "
+                "Inspect calibration and subgroup sample sizes before generalizing."
+            )
+        else:
+            status = "pass"
+            verdict = f"AUROC was consistent across {col} subgroups (spread {spread:.3f})."
+    elif task == "binary":
+        verdict = "Fewer than two unsuppressed subgroups had enough events to compare AUROC spread."
+
+    n_suppressed = sum(1 for r in rows if r.get("suppressed"))
+    facts = {
+        "plan_id": plan_id, "model": model_name, "column": col, "split": split,
+        "task": task, "binned": binned, "auroc_spread": spread,
+        "status": status, "verdict": verdict, "subgroups": rows,
+        "n_suppressed": n_suppressed,
+    }
+    analysis_log.log_action(
+        sid, "subgroup_check",
+        inputs={"plan_id": plan_id, "model": model_name, "column": col, "split": split},
+        outputs={"n_groups": len(rows), "n_suppressed": n_suppressed,
+                 "auroc_spread": spread, "status": status},
+        actor=actor,
+    )
+    display = {
+        "kind": "subgroups",
+        "plan_id": plan_id, "model": model_name, "column": col, "split": split,
+        "task": task, "binned": binned, "auroc_spread": spread,
+        "status": status, "verdict": verdict, "subgroups": rows,
+        "summary": f"Checked {model_name} across {col} subgroups ({split} split).",
+    }
+    return {"for_assistant": facts, "for_user": display}
