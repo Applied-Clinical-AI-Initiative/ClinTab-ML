@@ -672,3 +672,305 @@ def test_privacy_guards_block_small_cohorts_identifiers_and_rare_negative_class(
     rare_neg_plan = {**PLAN, "outcome": "rare_neg", "models": ["LogisticRegression"], "decisions": []}
     with pytest.raises(agent_tools.ToolError, match="non-event"):
         agent_tools.propose_plan(sid, rare_neg_plan)
+
+
+def test_mcp_config_endpoint_and_frozen_mode(client, home, monkeypatch):
+    import os
+    import sys
+
+    monkeypatch.setattr(agent, "_mcp_client_paths", lambda: {
+        "claude_desktop": str(home / "claude.json"),
+        "antigravity": str(home / "antigravity.json"),
+        "claude_code": str(home / "claude_code.json"),
+        "codex": str(home / "codex.toml"),
+        "gemini_cli": str(home / "gemini.json"),
+        "cursor": str(home / "cursor.json"),
+    })
+    monkeypatch.setattr(agent, "_detect_mcp_clients", lambda p: {
+        "claude_desktop": False, "antigravity": True, "claude_code": False,
+        "codex": False, "gemini_cli": False, "cursor": False,
+    })
+    r = client.get("/api/agent/mcp-config")
+    assert r.status_code == 200
+    cfg = r.get_json()
+    assert [c["id"] for c in cfg["clients"]] == [
+        "claude_desktop", "antigravity", "claude_code", "codex", "gemini_cli", "cursor", "other"
+    ]
+    assert cfg["data_dir"] == os.path.abspath(str(home))
+    assert cfg["server"]["env"]["CLINTAB_HOME"] == os.path.abspath(str(home))
+    assert cfg["server"]["args"][0].endswith("clintab_mcp.py")
+    assert os.path.isabs(cfg["server"]["args"][0])
+    assert cfg["mcp_status"] == {"connected": False}
+    # only detected app is primary when at least one app is detected
+    by_id = {c["id"]: c for c in cfg["clients"]}
+    assert by_id["antigravity"]["detected"] is True and by_id["antigravity"]["primary"] is True
+    assert by_id["codex"]["primary"] is False and by_id["other"]["can_install"] is False
+    # every JSON snippet parses cleanly; Codex snippet is valid TOML
+    for c in cfg["clients"]:
+        assert c["installed"] is False
+        if c["format"] == "toml":
+            assert "[mcp_servers.clintab]" in c["snippet"]
+            assert "[mcp_servers.clintab.env]" in c["snippet"]
+        else:
+            parsed = json.loads(c["snippet"])
+            assert parsed["mcpServers"]["clintab"] == cfg["server"]
+        if c.get("alt_snippet"):
+            alt = json.loads(c["alt_snippet"])
+            assert alt["servers"]["clintab"]["type"] == "stdio"
+            assert alt["servers"]["clintab"]["env"]["CLINTAB_HOME"] == os.path.abspath(str(home))
+    # endpoint records the live URL into runtime/app_url.txt
+    assert store.app_url() == cfg["app_url"]
+
+    # packaged desktop build uses --mcp flag instead of clintab_mcp.py path
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    frozen_cfg = agent.mcp_config(app_url="http://127.0.0.1:8765")
+    assert frozen_cfg["frozen"] is True
+    assert frozen_cfg["server"]["args"] == ["--mcp"]
+    assert frozen_cfg["app_url"] == "http://127.0.0.1:8765"
+
+
+def test_mcp_install_merges_backs_up_disconnects_and_guards_remote(client, home, monkeypatch):
+    import os
+
+    claude_cfg = home / "Claude" / "claude_desktop_config.json"
+    ag_cfg = home / "ag" / "mcp_config.json"
+    codex_cfg = home / "codex" / "config.toml"
+    monkeypatch.setattr(agent, "_mcp_client_paths", lambda: {
+        "claude_desktop": str(claude_cfg),
+        "antigravity": str(ag_cfg),
+        "claude_code": str(home / "claude_code.json"),
+        "codex": str(codex_cfg),
+        "gemini_cli": str(home / "gemini.json"),
+        "cursor": str(home / "cursor.json"),
+    })
+    claude_cfg.parent.mkdir(parents=True)
+    original = json.dumps({"theme": "dark", "mcpServers": {"other": {"command": "echo"}}}, indent=2)
+    claude_cfg.write_text(original, encoding="utf-8")
+
+    # 1) One-click connect merges cleanly and saves .bak
+    r = client.post("/api/agent/mcp-install", json={"client": "claude_desktop", "action": "connect"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True and body["changed"] is True
+    assert (home / "Claude" / "claude_desktop_config.json.bak").read_text(encoding="utf-8") == original
+    merged = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert merged["theme"] == "dark"
+    assert merged["mcpServers"]["other"] == {"command": "echo"}
+    assert merged["mcpServers"]["clintab"]["env"]["CLINTAB_HOME"] == os.path.abspath(str(home))
+    entry = next(c for c in body["config"]["clients"] if c["id"] == "claude_desktop")
+    assert entry["installed"] is True and entry["matches"] is True
+
+    # 2) Creating a brand-new JSON config file (Antigravity) creates parent dirs cleanly
+    r_ag = client.post("/api/agent/mcp-install", json={"client": "antigravity"})
+    assert r_ag.status_code == 200 and ag_cfg.exists()
+    assert "clintab" in json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"]
+
+    # 3) Codex TOML: preserves existing comments/tables, saves .bak, connects & disconnects cleanly
+    codex_cfg.parent.mkdir(parents=True)
+    codex_orig = '# user settings\nmodel = "o3"\n\n[mcp_servers.other]\ncommand = "echo"\n'
+    codex_cfg.write_text(codex_orig, encoding="utf-8")
+    r_cx = client.post("/api/agent/mcp-install", json={"client": "codex", "action": "connect"})
+    assert r_cx.status_code == 200 and r_cx.get_json()["changed"] is True
+    assert (home / "codex" / "config.toml.bak").read_text(encoding="utf-8") == codex_orig
+    cx_text = codex_cfg.read_text(encoding="utf-8")
+    assert '# user settings' in cx_text and '[mcp_servers.other]' in cx_text
+    assert '[mcp_servers.clintab]' in cx_text and '[mcp_servers.clintab.env]' in cx_text
+    cx_entry = next(c for c in r_cx.get_json()["config"]["clients"] if c["id"] == "codex")
+    assert cx_entry["installed"] is True and cx_entry["matches"] is True
+    r_cx_off = client.post("/api/agent/mcp-install", json={"client": "codex", "action": "disconnect"})
+    assert r_cx_off.status_code == 200 and r_cx_off.get_json()["changed"] is True
+    cx_after = codex_cfg.read_text(encoding="utf-8")
+    assert "[mcp_servers.clintab]" not in cx_after and "[mcp_servers.other]" in cx_after
+
+    # 4) Disconnect removes only 'clintab' from JSON and leaves other servers untouched
+    r_off = client.post("/api/agent/mcp-install", json={"client": "claude_desktop", "action": "disconnect"})
+    assert r_off.status_code == 200 and r_off.get_json()["changed"] is True
+    after = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert "clintab" not in after["mcpServers"]
+    assert after["mcpServers"]["other"] == {"command": "echo"} and after["theme"] == "dark"
+
+    # 5) Corrupt JSON is refused without overwriting
+    claude_cfg.write_text("{broken json", encoding="utf-8")
+    r_bad = client.post("/api/agent/mcp-install", json={"client": "claude_desktop"})
+    assert r_bad.status_code == 400 and "not valid JSON" in r_bad.get_json()["error"]
+    assert claude_cfg.read_text(encoding="utf-8") == "{broken json"
+
+    # 6) Remote IP is refused (loopback only), unknown client is refused
+    r_rem = client.post("/api/agent/mcp-install", json={"client": "antigravity"},
+                        environ_base={"REMOTE_ADDR": "203.0.113.5"})
+    assert r_rem.status_code == 403
+    r_unk = client.post("/api/agent/mcp-install", json={"client": "../../etc/passwd"})
+    assert r_unk.status_code == 400
+
+
+def test_mcp_status_exposed_on_status_and_history(client, home):
+    import os
+    store.record_mcp_activity("tool_call", tool="list_datasets", pid=os.getpid())
+    st_json = client.get("/api/agent/status").get_json()
+    hist_json = client.get("/api/agent/history").get_json()
+    assert st_json["mcp_status"]["connected"] is True and st_json["mcp_status"]["tool"] == "list_datasets"
+    assert hist_json["mcp_status"]["connected"] is True and hist_json["mcp_status"]["tool"] == "list_datasets"
+    assert st_json["dataset_name"] is None
+    _upload(client, n=250)
+    assert client.get("/api/agent/status").get_json()["dataset_name"] == "d.csv"
+    assert client.get("/api/agent/history").get_json()["dataset_name"] == "d.csv"
+
+
+def test_clintab_mcp_keeps_heavy_imports_lazy():
+    import ast, os
+    src = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "clintab_mcp.py"),
+               encoding="utf-8").read()
+    tree = ast.parse(src)
+    top_imports = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_imports.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            top_imports.add(node.module or "")
+            top_imports.update(f"{node.module}.{a.name}" for a in node.names)
+    heavy = {"clintab.agent", "clintab.agent_tools", "clintab.plan", "clintab.workflow",
+             "sklearn", "matplotlib", "lifelines", "statsmodels", "pandas"}
+    assert not (top_imports & heavy)
+
+
+def test_desktop_mcp_flag_handles_missing_mcp_cleanly(tmp_path, monkeypatch, capsys):
+    import builtins
+    import clintab_desktop
+
+    monkeypatch.setenv("CLINTAB_HOME", str(tmp_path))
+    real_import = builtins.__import__
+
+    def no_mcp(name, *args, **kwargs):
+        if name == "clintab_mcp" or name.startswith("mcp"):
+            raise ImportError("No module named 'mcp'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_mcp)
+    rc = clintab_desktop.main(["--mcp"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""                 # never corrupt MCP stdio stdout
+    assert "requirements-agent.txt" in captured.err
+
+
+def test_mcp_list_datasets_puts_active_browser_dataset_first(client, home):
+    pytest.importorskip("mcp.server.mcpserver")
+    import clintab_mcp
+
+    sid1 = _upload(client, n=250)
+    sid2 = _upload(client, n=250)
+    # newest uploaded dataset is active and listed first
+    rows = clintab_mcp.list_datasets()
+    assert [r["session_id"] for r in rows] == [sid2, sid1]
+    assert rows[0].get("active") is True and "active" not in rows[1]
+    # activating an earlier dataset in the browser moves it to the top for MCP
+    assert client.post(f"/api/sessions/{sid1}/activate").status_code == 200
+    rows2 = clintab_mcp.list_datasets()
+    assert [r["session_id"] for r in rows2] == [sid1, sid2]
+    assert rows2[0].get("active") is True and "active" not in rows2[1]
+
+
+def test_part2_tripod_and_study_quality_audit_before_and_after_run(home):
+    sid = _session()
+    # Pre-plan audit & TRIPOD check work on an uploaded dataset alone
+    pre = agent_tools.audit_study_quality(sid)
+    assert pre["for_user"]["kind"] == "audit"
+    assert pre["for_assistant"]["plan_id"] is None
+    by_id = {d["id"]: d for d in pre["for_assistant"]["domains"]}
+    assert by_id["model_quality"]["status"] == "not_run"
+
+    trip = agent_tools.get_tripod_report(sid)
+    assert trip["for_user"]["kind"] == "tripod"
+    assert trip["for_assistant"]["summary"]["total"] > 0
+    assert trip["for_user"]["counts"] == trip["for_assistant"]["summary"]
+
+    # Propose, approve, run, and test a plan, then audit again
+    pid = agent_tools.propose_plan(sid, PLAN)["for_assistant"]["plan_id"]
+    plan.approve(sid, pid, {"alb": "flag"}, approver={"kind": "person"})
+    agent_tools.run_plan(sid, pid)
+    agent_tools.evaluate_on_test(sid, pid)
+
+    post = agent_tools.audit_study_quality(sid, pid)
+    fa = post["for_assistant"]
+    assert fa["plan_id"] == pid
+    h = fa["highlights"]
+    assert h["best_model"] == "LogisticRegression"
+    assert h["eval_split"] == "test"
+    assert h["test_auroc"] is not None and h["val_auroc"] is not None and h["auroc_gap"] is not None
+    assert h["cal_slope"] is not None and h["oe_ratio"] is not None
+    assert h["tripod_found"] > trip["for_assistant"]["summary"]["found"]
+    # Verify agent._dispatch exposes all 3 Part 2 tools
+    assert agent._dispatch(sid, "get_tripod_report", {}, lambda m: None)["for_user"]["kind"] == "tripod"
+    assert agent._dispatch(sid, "audit_study_quality", {"plan_id": pid}, lambda m: None)["for_user"]["kind"] == "audit"
+
+
+def test_check_subgroups_enforces_privacy_test_lock_and_binning(home):
+    df = demo.make_demo_dataset(n=1500, seed=7)
+    # Plant a rare sensitive category (<5 rows) and a unique identifier column
+    df["sex"] = df["sex"].astype(str)
+    df.loc[df.index[:2], "sex"] = "RARE_SENSITIVE_LABEL"
+    df["patient_mrn"] = [f"MRN-{i:06d}" for i in range(len(df))]
+    sid = _session(df)
+
+    pid = agent_tools.propose_plan(sid, PLAN)["for_assistant"]["plan_id"]
+    plan.approve(sid, pid, {"alb": "no"}, approver={"kind": "person"})
+    agent_tools.run_plan(sid, pid)
+
+    # Cannot peek at test-set subgroups before evaluate_on_test locks the test set
+    with pytest.raises(agent_tools.ToolError, match="evaluate_on_test"):
+        agent_tools.check_subgroups(sid, pid, "sex", split="test")
+
+    # Identifier / free-text columns are rejected
+    with pytest.raises(agent_tools.ToolError, match="identifier"):
+        agent_tools.check_subgroups(sid, pid, "patient_mrn", split="validation")
+
+    # Validation categorical subgroups hide rare category strings and <5 counts
+    sub_val = agent_tools.check_subgroups(sid, pid, "sex", split="validation")
+    assert sub_val["for_user"]["kind"] == "subgroups"
+    blob = json.dumps(sub_val)
+    assert "RARE_SENSITIVE_LABEL" not in blob
+    unsuppressed = [r for r in sub_val["for_assistant"]["subgroups"] if not r.get("suppressed")]
+    assert len(unsuppressed) >= 2
+    assert all(r["metrics"]["AUROC"] is not None for r in unsuppressed)
+
+    # Continuous column is quartile-binned without exposing exact min/max
+    sub_age = agent_tools.check_subgroups(sid, pid, "age", split="validation")
+    assert sub_age["for_assistant"]["binned"] is True
+    assert len(sub_age["for_assistant"]["subgroups"]) >= 2
+
+    # Once evaluate_on_test has locked the test set, split="test" is allowed
+    agent_tools.evaluate_on_test(sid, pid)
+    sub_test = agent_tools.check_subgroups(sid, pid, "sex", split="test")
+    assert sub_test["for_assistant"]["split"] == "test"
+    assert "RARE_SENSITIVE_LABEL" not in json.dumps(sub_test)
+
+    # Logged cleanly in analysis_log without leaking suppressed strings
+    logs = analysis_log.read_log(sid)
+    assert any(e["action"] == "subgroup_check" for e in logs)
+    assert "RARE_SENSITIVE_LABEL" not in json.dumps(logs)
+
+
+def test_mcp_exposes_part2_critique_tools_without_leaking_rows(home):
+    pytest.importorskip("mcp.server.mcpserver")
+    import clintab_mcp
+
+    tools = asyncio.run(clintab_mcp.server.list_tools())
+    names = {t.name for t in tools}
+    assert {"get_tripod_report", "audit_study_quality", "check_subgroups"} <= names
+
+    sid = _session()
+    pid = clintab_mcp.propose_plan(sid, PLAN)["plan_id"]
+    plan.approve(sid, pid, {"alb": "no"}, approver={"kind": "person"})
+    clintab_mcp.run_plan(sid, pid)
+
+    audit = clintab_mcp.audit_study_quality(sid, pid)
+    trip = clintab_mcp.get_tripod_report(sid)
+    subs = clintab_mcp.check_subgroups(sid, pid, "sex", split="validation")
+
+    assert audit["plan_id"] == pid and len(audit["domains"]) == 4
+    assert trip["summary"]["found"] >= 1
+    assert subs["column"] == "sex" and subs["split"] == "validation"
+
+    shown = agent.load_display(sid)
+    kinds = {e["display"].get("kind") for e in shown if e.get("event") == "tool_done" and e.get("display")}
+    assert {"audit", "tripod", "subgroups"} <= kinds

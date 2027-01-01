@@ -205,6 +205,9 @@ function parseNumberList(text) {
 
 // ---------- tab navigation ----------
 function refreshTab(tab) {
+  if (typeof syncPendingPlanAlert === "function" && typeof AGENT !== "undefined") {
+    syncPendingPlanAlert(Object.values(AGENT.plans));
+  }
   if (tab === "summary") loadSummary();
   if (tab === "assistant") initAssistant();
   if (tab === "train") initTrain();
@@ -2044,26 +2047,45 @@ function logStepSummary(e) {
   if (o.status) bits.push(String(o.status));
   return bits.join(" · ");
 }
+function renderExpandableTrace(box, rowsHtml, limit = 5, noun = "items") {
+  if (rowsHtml.length <= limit) {
+    box.innerHTML = rowsHtml.join("");
+    return;
+  }
+  const extra = rowsHtml.length - limit;
+  box.innerHTML =
+    rowsHtml.slice(0, limit).join("") +
+    `<div class="trace-more" style="display:none">${rowsHtml.slice(limit).join("")}</div>` +
+    `<div class="trace-more-row"><button type="button" class="ghost sm trace-toggle">View more (${extra} more ${esc(noun)})</button></div>`;
+  const more = box.querySelector(".trace-more");
+  const btn = box.querySelector(".trace-toggle");
+  btn.onclick = () => {
+    const open = more.style.display !== "none";
+    more.style.display = open ? "none" : "flex";
+    btn.textContent = open ? `View more (${extra} more ${noun})` : "Show fewer";
+  };
+}
 async function loadLogSteps() {
   const d = await jget("/api/report/log");
   const box = $("logSteps");
   if (d.error) { box.innerHTML = ""; return; }
   const entries = d.entries || [];
   if (!entries.length) { box.innerHTML = `<span class="muted small">Nothing logged yet.</span>`; return; }
-  box.innerHTML = entries.map((e, n) => {
+  const rows = entries.map((e, n) => {
     const who = whoLabel(e.actor);
     return `<details><summary><span class="n">${n + 1}</span><span class="t">${esc(whenLabel(e.timestamp))}</span>
       <span class="who ${who.cls}">${esc(who.text)}</span>${toolTag(e.actor)}<span class="what">${esc(LOG_STEP_LABEL[e.action] || e.action)}</span>
       <span class="sum">${esc(logStepSummary(e))}</span></summary>
       <div class="rec">${jsonBlock("What went in", e.inputs)}${jsonBlock("What came out", e.outputs)}</div></details>`;
-  }).join("");
+  });
+  renderExpandableTrace(box, rows, 5, "steps");
 }
 async function loadToolCalls() {
   const d = await jget("/api/agent/calls");
   const box = $("toolCalls");
   const calls = d.calls || [];
   if (!calls.length) { box.innerHTML = `<span class="muted small">No assistant has called a tool on this dataset yet.</span>`; return; }
-  box.innerHTML = calls.map((c, n) => {
+  const rows = calls.map((c, n) => {
     const who = whoLabel(c.by);
     const args = JSON.stringify(c.arguments || {});
     const took = isNum(c.seconds) ? ` · ${fmt(c.seconds, 1)} s` : "";
@@ -2073,7 +2095,8 @@ async function loadToolCalls() {
       ${c.ok ? "" : `<span class="bad">refused</span>`}</summary>
       <div class="rec">${jsonBlock("Arguments it sent", c.arguments || {})}
         ${c.ok ? jsonBlock("What it got back", c.result) : jsonBlock("Why it was refused", c.error)}</div></details>`;
-  }).join("");
+  });
+  renderExpandableTrace(box, rows, 5, "calls");
 }
 async function loadLogCheck() {
   const d = await jget("/api/report/verify-log");
@@ -2321,16 +2344,29 @@ function enableDragSelect(container) {
 // here, then runs it with the app's own tools (clintab/agent.py)
 // =====================================================================
 const AGENT = { busy: false, enabled: false, plans: {}, toolLine: null, live: null,
-  nEvents: 0, polling: false };
+  nEvents: 0, polling: false, status: null, models: null, mcp: null, mcpStatus: null,
+  datasetName: null, setupMode: null, setupTouched: false, mcpClient: "claude_desktop",
+  mcpMoreOpen: false, mcpManualOpen: false, trail: [], trailOpen: false,
+  notifiedPlans: {} };
 const TIMING_LABEL = {
   baseline: "at baseline (admission or registration)", pre_procedure: "before the procedure",
   intra_procedure: "during the procedure", post_procedure: "after the procedure",
   discharge: "at discharge", follow_up: "during follow-up",
 };
-const MISSING_LABEL = { impute: "impute", impute_indicator: "impute + missing flag",
-  include: "leave missing (the model fills it)" };
-const PLAN_STATUS = { awaiting_approval: "Waiting for your approval", locked: "Approved and locked",
-  superseded: "Replaced by a newer plan" };
+const TIMING_SHORT = {
+  baseline: "Baseline", pre_procedure: "Pre-op",
+  intra_procedure: "Intra-op", post_procedure: "Post-op",
+  discharge: "Discharge", follow_up: "Follow-up",
+};
+const TIMING_TITLE = {
+  baseline: "Baseline", pre_procedure: "Pre-operative",
+  intra_procedure: "Intra-operative", post_procedure: "Post-operative",
+  discharge: "At discharge", follow_up: "Follow-up",
+};
+const MISSING_LABEL = { impute: "Impute", impute_indicator: "Impute + missing flag",
+  include: "Model default" };
+const PLAN_STATUS = { awaiting_approval: "Needs approval", locked: "Locked",
+  superseded: "Superseded" };
 
 // a little markdown: paragraphs, - lists, **bold**, `code` (escaped first)
 function mdLite(text) {
@@ -2347,100 +2383,872 @@ function mdLite(text) {
 
 const fromMcp = (rec) => ((rec || {}).proposed_by || {}).via === "MCP server";
 
-// the model picker: Claude models, and the models Ollama has on this computer
-// (each in scripted mode, and in tool mode when it can call tools)
-function renderModelPicker(m, st) {
-  const bar = $("agentModelBar"), sel = $("agentModel");
-  const models = (m && m.models) || [];
-  if (st.turned_off || !models.length) { bar.style.display = "none"; return; }
-  bar.style.display = "flex";
-  sel.innerHTML = "";
-  [["Claude (sends summaries to Anthropic)", x => !x.local],
-   ["On this computer (Ollama)", x => x.local]].forEach(([label, keep]) => {
-    const items = models.filter(keep);
-    if (!items.length) return;
-    const g = el("optgroup", { label });
-    items.forEach(x => g.appendChild(el("option", {
-      value: x.id, textContent: x.label + (x.ready ? "" : " (not available)"),
-      disabled: !x.ready && x.id !== m.current, title: x.why || x.note })));
-    sel.appendChild(g);
-  });
-  sel.value = m.current;
-  const cur = models.find(x => x.id === m.current);
-  $("agentModelNote").textContent = [cur ? cur.note : "",
-    m.ollama ? `No local models listed: ${m.ollama}` : ""].filter(Boolean).join(" ");
+function _mcpAgeLabel(sec) {
+  if (!isNum(sec) || sec < 15) return "Active just now";
+  if (sec < 60) return `Active ${Math.round(sec)}s ago`;
+  if (sec < 3600) return `Active ${Math.round(sec / 60)}m ago`;
+  return `Active ${Math.round(sec / 3600)}h ago`;
 }
 
-$("agentModel").addEventListener("change", async (e) => {
-  const sel = e.target, want = sel.value;
-  sel.disabled = true;
+function renderSetupSummary() {
+  const sum = $("agentSetupSummary");
+  if (!sum) return;
+  const st = AGENT.status || {}, m = AGENT.models || {}, cfg = AGENT.mcp || {}, ms = AGENT.mcpStatus || {};
+  const connected = (cfg.clients || []).filter(c => c.installed && c.matches).map(c => c.label);
+  if (ms.connected && !st.enabled) {
+    const label = connected.length ? `${connected.join(", ")} connected` : "Connected via MCP";
+    const age = _mcpAgeLabel(ms.age_seconds);
+    sum.title = ms.tool ? `Connected via MCP (last tool: ${ms.tool})` : "Connected via MCP";
+    sum.innerHTML = `<span class="mcp-dot" aria-hidden="true"></span><span class="mcp-label">${esc(label)}</span> &middot; <span>${esc(age)}</span>`;
+    return;
+  }
+  sum.title = "";
+  if (st.turned_off) {
+    sum.textContent = "In-app assistant off · MCP available";
+  } else if (st.enabled) {
+    const cur = (m.models || []).find(x => x.id === m.current);
+    const kind = cur && cur.local ? "Local" : "API";
+    sum.textContent = `${kind} · ${cur ? cur.label : st.model}`;
+  } else if (connected.length) {
+    sum.textContent = `MCP · ${connected.join(", ")} connected`;
+  } else {
+    sum.textContent = "Choose how to connect";
+  }
+}
+
+function renderMcpStatus(ms) {
+  AGENT.mcpStatus = ms || { connected: false };
+  renderSetupSummary();
+}
+
+// Keep awaiting-approval plans impossible to miss from ANY tab (sidebar badge,
+// top-of-page banner on other tabs, and browser tab title).
+function syncPendingPlanAlert(plans) {
+  const waiting = (plans || []).filter(p => p && p.status === "awaiting_approval");
+  const latest = waiting[waiting.length - 1] || null;
+  const navLink = document.querySelector('.nav a[data-tab="assistant"]');
+  if (navLink) {
+    let badge = navLink.querySelector(".nav-plan-badge");
+    if (latest) {
+      if (!badge) {
+        badge = el("span", { className: "nav-plan-badge" }, "Plan ready");
+        navLink.appendChild(badge);
+      }
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+  document.title = latest ? "(1) Plan ready to approve — ClinTAB-ML" : "ClinTAB-ML";
+
+  const banner = $("pendingPlanBanner");
+  const onAssistant = $("tab-assistant") && $("tab-assistant").classList.contains("active");
+  if (banner) {
+    if (latest && !onAssistant) {
+      const title = (latest.plan && latest.plan.title) || latest.id;
+      banner.style.display = "flex";
+      banner.innerHTML = `<div class="pending-banner-text">
+          <b>Analysis plan waiting for your approval</b>
+          <span>Plan ${esc(latest.id)}: ${esc(title)}</span>
+        </div>
+        <button type="button" id="pendingBannerOpen">Review &amp; Approve &rarr;</button>`;
+      $("pendingBannerOpen").onclick = () => {
+        document.querySelector('.nav a[data-tab="assistant"]').click();
+        setTimeout(() => {
+          const card = document.querySelector(`.plan-card[data-plan="${latest.id}"]`);
+          const target = card && (card.closest("[data-plan-wrap]") || card);
+          if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 120);
+      };
+    } else {
+      banner.style.display = "none";
+      banner.innerHTML = "";
+    }
+  }
+  if (latest && !AGENT.notifiedPlans[latest.id]) {
+    AGENT.notifiedPlans[latest.id] = true;
+    if (!onAssistant) {
+      toast(`New analysis plan (${latest.id}) ready — open Assistant to review & approve.`, "warn");
+    }
+  }
+}
+
+const TRAIL_SHORT = {
+  get_data_overview: "Inspected dataset",
+  screen_columns: "Screened columns",
+  propose_plan: "Proposed plan",
+  run_plan: "Trained models",
+  check_stability: "Checked stability",
+  evaluate_on_test: "Scored test set",
+  get_methods_text: "Wrote methods",
+  get_tripod_report: "Checked TRIPOD+AI",
+  audit_study_quality: "Audited study quality",
+  check_subgroups: "Checked subgroups",
+};
+
+function _auditTrailListHtml() {
+  const items = AGENT.trail || [];
+  if (!items.length) return "";
+  return `<ul>${items.map(x => {
+    const cls = x.ok ? "" : ' class="trail-err"';
+    const mark = x.ok ? "&#10003; " : "&#10007; ";
+    return `<li${cls}>${mark}${esc(x.detail || x.label || x.tool)}</li>`;
+  }).join("")}</ul>`;
+}
+
+function renderActivityTrail() {
+  const wrap = $("activityTrailWrap");
+  if (!wrap) return;
+  const items = AGENT.trail || [];
+  const log = $("chatLog");
+  const hasPlanCard = !!(log && log.querySelector(".plan-card"));
+  // Update inline audit buttons on any rendered protocol cards
+  if (log) {
+    log.querySelectorAll(".proto-audit-toggle").forEach(btn => {
+      btn.style.display = items.length ? "inline" : "none";
+      btn.textContent = `Audit trail (${items.length} step${items.length === 1 ? "" : "s"})`;
+    });
+    log.querySelectorAll(".proto-audit").forEach(box => {
+      box.innerHTML = _auditTrailListHtml();
+      if (!items.length) box.style.display = "none";
+    });
+  }
+  // Once a protocol card is on screen, the audit trail lives quietly in its footer
+  if (!items.length || hasPlanCard) { wrap.innerHTML = ""; return; }
+  const hasGoodPlan = items.some(x => x.tool === "propose_plan" && x.ok);
+  const visible = items.filter(x => !(hasGoodPlan && x.tool === "propose_plan" && !x.ok));
+  const okSteps = [];
+  visible.forEach(x => {
+    if (!x.ok) return;
+    const lbl = TRAIL_SHORT[x.tool] || x.label || x.tool;
+    if (!okSteps.includes(lbl)) okSteps.push(lbl);
+  });
+  const errCount = visible.filter(x => !x.ok).length;
+  const parts = okSteps.map(s => `<span class="trail-ok">&#10003;</span> ${esc(s)}`);
+  if (errCount) parts.push(`<span style="color:var(--err)">${errCount} issue${errCount > 1 ? "s" : ""}</span>`);
+  const summaryHtml = parts.length ? parts.join(" &middot; ") : `${items.length} step${items.length > 1 ? "s" : ""}`;
+  const detailRows = items.map(x => {
+    const cls = x.ok ? "" : ' class="trail-err"';
+    const mark = x.ok ? "&#10003; " : "&#10007; ";
+    const text = x.detail || x.label || x.tool;
+    return `<li${cls}>${mark}${esc(text)}</li>`;
+  }).join("");
+  wrap.innerHTML = `<details class="trail-bar"${AGENT.trailOpen ? " open" : ""}>
+    <summary>${summaryHtml} <span class="muted">(${items.length} step${items.length > 1 ? "s" : ""})</span></summary>
+    <ul class="trail-list">${detailRows}</ul>
+  </details>`;
+  const det = wrap.querySelector("details");
+  if (det) det.addEventListener("toggle", () => { AGENT.trailOpen = det.open; });
+}
+
+function _renderAppRow(c) {
+  let badge = "", btns = "";
+  if (!c.can_install) {
+    btns = `<button type="button" class="ghost sm" data-mcp-manual-pick="${esc(c.id)}">Show config</button>`;
+  } else if (c.parse_error) {
+    badge = `<span class="tag warn" title="${esc(c.parse_error)}">Invalid JSON</span>`;
+  } else if (c.installed && c.matches) {
+    badge = `<span class="tag ok">Connected</span>`;
+    btns = `<button type="button" class="ghost sm" data-mcp-action="disconnect" data-mcp-id="${esc(c.id)}">Disconnect</button>`;
+  } else if (c.installed && !c.matches) {
+    badge = `<span class="tag warn">Needs update</span>`;
+    btns = `<button type="button" class="sm" data-mcp-action="connect" data-mcp-id="${esc(c.id)}">Update</button>
+            <button type="button" class="ghost sm" data-mcp-action="disconnect" data-mcp-id="${esc(c.id)}">Disconnect</button>`;
+  } else {
+    if (c.detected) badge = `<span class="tag">Detected</span>`;
+    btns = `<button type="button" class="sm" data-mcp-action="connect" data-mcp-id="${esc(c.id)}">Connect</button>`;
+  }
+  const cls = c.installed && c.matches ? "mcp-app is-connected" : "mcp-app";
+  return `<div class="${cls}">
+    <div class="mcp-app-info">
+      <div class="mcp-app-title"><span class="mcp-app-name">${esc(c.label)}</span>${badge}</div>
+      <span class="mcp-app-sub">${esc(c.short || "")}</span>
+    </div>
+    <div class="mcp-app-actions">${btns}</div>
+  </div>`;
+}
+
+function renderSetupPanel() {
+  const det = $("agentSetup"), body = $("agentSetupBody"), sum = $("agentSetupSummary");
+  if (!det || !body) return;
+  const st = AGENT.status || {}, m = AGENT.models || {}, cfg = AGENT.mcp || {};
+  if (!AGENT.setupMode) {
+    const cur = (m.models || []).find(x => x.id === m.current);
+    AGENT.setupMode = st.enabled ? (cur && cur.local ? "ollama" : "claude") : "mcp";
+  }
+  document.querySelectorAll("#setupModeSeg button").forEach(b =>
+    b.classList.toggle("on", b.dataset.setupMode === AGENT.setupMode));
+  renderSetupSummary();
+
+  if (AGENT.setupMode === "mcp") {
+    const clients = (cfg && cfg.clients) || [];
+    if (!clients.length) {
+      body.innerHTML = `<div class="setup-box"><span class="small muted">Could not load MCP settings.</span></div>`;
+      return;
+    }
+    const primary = clients.filter(c => c.primary);
+    const others = clients.filter(c => !c.primary);
+    if (!clients.some(c => c.id === AGENT.mcpClient)) AGENT.mcpClient = clients[0].id;
+    const cur = clients.find(c => c.id === AGENT.mcpClient) || clients[0];
+
+    const installNote = !cfg.mcp_installed
+      ? `<div class="small" style="margin:10px 0 6px;color:#a86511"><b>One-time step:</b> run <code>${esc(cfg.install_cmd)}</code> (or launch via <code>./run.sh</code>)${cfg.python_ok ? "" : ` — needs Python 3.11+ (current: ${esc(cfg.python_version)})`}.</div>`
+      : "";
+    const moreNames = others.slice(0, 4).map(c => c.label).join(", ");
+    const moreHtml = others.length ? `
+      <details class="mcp-more"${AGENT.mcpMoreOpen ? " open" : ""}>
+        <summary><span class="mcp-plus" aria-hidden="true"></span><span>Other AI apps</span><span class="mcp-more-names">${esc(moreNames)}${others.length > 4 ? "…" : ""}</span></summary>
+        <div class="mcp-apps" style="margin-top:8px">${others.map(_renderAppRow).join("")}</div>
+      </details>` : "";
+
+    const manualTabs = `<div class="seg" role="tablist">${clients.map(c =>
+      `<button type="button" data-mcp-client="${esc(c.id)}" class="${c.id === cur.id ? "on" : ""}">${esc(c.label)}</button>`
+    ).join("")}</div>`;
+    const altHtml = cur.alt_snippet ? `
+      <div class="mcp-row">
+        <span class="small muted">${esc(cur.alt_label || "VS Code format")}</span>
+        <button type="button" class="ghost sm" data-mcp-copy="alt">Copy VS Code config</button>
+      </div>
+      <pre class="mcp-pre">${esc(cur.alt_snippet)}</pre>` : "";
+
+    body.innerHTML = `
+      <div class="setup-steps">
+        <span class="setup-step"><span class="setup-step-num">1</span>Click Connect next to your AI app</span>
+        <span class="setup-step"><span class="setup-step-num">2</span>Restart your AI app and ask about your uploaded dataset</span>
+      </div>
+      ${installNote}
+      <div class="mcp-apps">${primary.map(_renderAppRow).join("")}</div>
+      ${moreHtml}
+      <details class="mcp-manual"${AGENT.mcpManualOpen ? " open" : ""}>
+        <summary>Advanced / manual setup</summary>
+        <div style="margin-top:10px">
+          ${manualTabs}
+          <p class="small" style="margin:10px 0 4px">${esc(cur.note)}</p>
+          <div class="mcp-row">
+            <span class="small muted">Config file: <code>${esc(cur.file_hint)}</code></span>
+            <button type="button" class="ghost sm" data-mcp-copy="main">Copy config</button>
+          </div>
+          <pre class="mcp-pre">${esc(cur.snippet)}</pre>
+          ${altHtml}
+          <div class="small muted" style="margin-top:8px">App URL: <code>${esc(cfg.app_url)}</code> &middot; Data folder (<code>CLINTAB_HOME</code>): <code>${esc(cfg.data_dir)}</code></div>
+        </div>
+      </details>`;
+    const moreEl = body.querySelector(".mcp-more");
+    if (moreEl) moreEl.addEventListener("toggle", () => { AGENT.mcpMoreOpen = moreEl.open; });
+    const manEl = body.querySelector(".mcp-manual");
+    if (manEl) manEl.addEventListener("toggle", () => { AGENT.mcpManualOpen = manEl.open; });
+    return;
+  }
+
+  if (AGENT.setupMode === "ollama") {
+    const locals = ((m && m.models) || []).filter(x => x.local);
+    if (!locals.length) {
+      body.innerHTML = `<div class="setup-box">
+        <div><b>Run 100% offline on this computer with Ollama.</b> Nothing leaves your machine and no API key is needed.</div>
+        <div class="small muted">1. Install and start Ollama from <a href="https://ollama.com" target="_blank" rel="noopener">ollama.com</a> &middot; 2. Pull a model: <code>ollama pull qwen3:8b</code></div>
+        <div><button type="button" class="ghost sm" data-setup-recheck="1">Recheck Ollama</button></div>
+      </div>`;
+      return;
+    }
+    const opts = locals.map(x => `<option value="${esc(x.id)}"${x.id === m.current ? " selected" : ""}>${esc(x.label)}</option>`).join("");
+    const active = locals.find(x => x.id === m.current);
+    const useBtn = !active ? `<button type="button" class="sm" data-setup-activate="ollama">Use local model</button>` : `<span class="tag ok">Active</span>`;
+    body.innerHTML = `<div class="setup-box">
+      <div class="flex"><label style="margin:0"><b>Local model</b></label>
+        <select class="setup-model-select" data-setup-select="ollama">${opts}</select>${useBtn}</div>
+      <div class="small muted">${esc((active || locals[0]).note)} Nothing leaves this computer.</div>
+    </div>`;
+    return;
+  }
+
+  // API key (Claude)
+  const claudes = ((m && m.models) || []).filter(x => !x.local);
+  const ready = claudes.some(x => x.ready);
+  if (!ready) {
+    body.innerHTML = `<div class="setup-box">
+      <div><b>Use the built-in chat with an Anthropic Console API key.</b></div>
+      <div class="small muted">Run <code>pip install -r requirements-agent.txt</code>, set <code>ANTHROPIC_API_KEY</code> in your terminal, and restart ClinTAB-ML. Sends data summaries only (never patient rows).</div>
+    </div>`;
+    return;
+  }
+  const opts = claudes.map(x => `<option value="${esc(x.id)}"${x.id === m.current ? " selected" : ""}>${esc(x.label)}</option>`).join("");
+  const active = claudes.find(x => x.id === m.current);
+  const useBtn = !active ? `<button type="button" class="sm" data-setup-activate="claude">Use Claude API</button>` : `<span class="tag ok">Active</span>`;
+  body.innerHTML = `<div class="setup-box">
+    <div class="flex"><label style="margin:0"><b>Claude model</b></label>
+      <select class="setup-model-select" data-setup-select="claude">${opts}</select>${useBtn}</div>
+    <div class="small muted">${esc((active || claudes[0]).note)} Sends data summaries only, never patient rows.</div>
+  </div>`;
+}
+
+async function _switchAgentModel(want) {
   const r = await jpost("/api/agent/model", { model: want });
-  sel.disabled = false;
   if (r.error) toast(r.error, "err");
-  else toast(`The assistant now uses ${want}.`, "ok");
-  initAssistant();
+  else toast(`Switched assistant to ${want}.`, "ok");
+  await initAssistant();
+}
+
+function _connectedMcpAppLabel() {
+  const cfg = AGENT.mcp || {};
+  const connected = (cfg.clients || []).filter(c => c.installed && c.matches).map(c => c.label);
+  if (connected.length === 1) return connected[0];
+  if (connected.length > 1) return connected.slice(0, 2).join(" or ");
+  return "your AI app";
+}
+
+function _starterPrompts(mode) {
+  const ds = AGENT.datasetName || "";
+  const isDemo = /demo_hip_knee/i.test(ds);
+  const inApp = mode !== "mcp";
+  if (isDemo) {
+    return [
+      {
+        kicker: "Prediction plan",
+        text: inApp
+          ? "Build a pre-op model to predict 30-day readmission after hip or knee replacement."
+          : "Look at my dataset in ClinTAB-ML and put together a pre-op plan to predict 30-day readmission.",
+      },
+      {
+        kicker: "Leakage & data check",
+        text: inApp
+          ? "Check all columns for missing values, post-op leakage risks, and whether our sample size is large enough."
+          : "Check my ClinTAB-ML dataset for missing values, any post-op leakage columns, and whether the sample size is large enough.",
+      },
+      {
+        kicker: "Study feasibility",
+        text: inApp
+          ? "Audit this dataset's quality and sample size. Is 30-day readmission a good fit here?"
+          : "Audit my ClinTAB-ML dataset quality and sample size before modeling. Is 30-day readmission a good fit here?",
+      },
+    ];
+  }
+  return [
+    {
+      kicker: "Prediction plan",
+      text: inApp
+        ? "Look through this dataset and put together a leakage-free prediction plan for the main clinical outcome."
+        : "Look at my dataset in ClinTAB-ML, suggest the main clinical outcome, and put together a leakage-free prediction plan.",
+    },
+    {
+      kicker: "Leakage & data check",
+      text: inApp
+        ? "Check all columns for missing values, leakage risks, and whether the sample size is large enough."
+        : "Check my ClinTAB-ML dataset for missing values, potential leakage columns, and whether the sample size is large enough.",
+    },
+    {
+      kicker: "Study feasibility",
+      text: inApp
+        ? "Audit this dataset's quality and sample size. What clinical question fits this dataset best?"
+        : "Audit my ClinTAB-ML dataset quality and sample size before modeling. What clinical question fits best?",
+    },
+  ];
+}
+
+function renderEmptyWorkspace() {
+  const log = $("chatLog"), comp = $("chatComposer");
+  if (!log) return;
+  const st = AGENT.status || {}, m = AGENT.models || {}, cfg = AGENT.mcp || {};
+  const mode = AGENT.setupMode || "mcp";
+  const curModel = (m.models || []).find(x => x.id === m.current);
+  const activeIsLocal = !!(st.enabled && curModel && curModel.local);
+  const activeIsClaude = !!(st.enabled && curModel && !curModel.local);
+  const hasRealContent = Array.from(log.children).some(ch => !ch.classList.contains("starter-panel") && !ch.classList.contains("chat-empty"));
+
+  // Show composer when in-app chat is active (and either already chatting or viewing an in-app mode)
+  if (comp) {
+    const showComp = AGENT.enabled && (hasRealContent || mode !== "mcp");
+    comp.style.display = showComp ? "block" : "none";
+  }
+  if (hasRealContent) return;
+
+  const dsBadge = AGENT.datasetName ? `<code>${esc(AGENT.datasetName)}</code>` : "your dataset";
+  const prompts = _starterPrompts(mode);
+  let title = "", meta = "", sub = "", actionMode = "copy", foot = "";
+
+  if (mode === "mcp") {
+    const connected = (cfg.clients || []).filter(c => c.installed && c.matches).map(c => c.label);
+    const appLabel = _connectedMcpAppLabel();
+    if (connected.length) {
+      title = `Ready on ${dsBadge}`;
+      meta = `Using ${connected.join(", ")}`;
+      sub = `Copy a prompt into ${esc(appLabel)}, or write your own. When it suggests a plan, it will show up here for you to review and lock.`;
+    } else {
+      title = `Connect an AI app to start on ${dsBadge}`;
+      meta = "MCP mode";
+      sub = `Click Connect next to an app above and restart it. Once connected, paste any prompt below into that app and the plan will show up here.`;
+    }
+    actionMode = "copy";
+    foot = "Patient rows never leave your computer. Your AI app only sees column summaries and aggregate results.";
+  } else if (mode === "ollama") {
+    const locals = ((m && m.models) || []).filter(x => x.local);
+    if (activeIsLocal) {
+      title = `Ready locally on ${dsBadge}`;
+      meta = `${curModel.label} · Offline`;
+      sub = "Click a prompt below to drop it into the chat box, or just ask your own question. Everything runs locally on this machine.";
+      actionMode = "fill";
+      foot = "Runs completely offline through Ollama. Nothing leaves your computer.";
+    } else if (locals.length) {
+      title = `Local Ollama ready for ${dsBadge}`;
+      meta = "Offline mode";
+      sub = `Click "Use local model" above to chat right inside ClinTAB-ML. Here are a few prompts you can try once it's active:`;
+      actionMode = "copy";
+      foot = "Switch to a local model above to run prompts directly here with no external network calls.";
+    } else {
+      title = `Run locally with Ollama on ${dsBadge}`;
+      meta = "Not running";
+      sub = "Start Ollama and pull a model above (like qwen3:8b) to chat right inside ClinTAB-ML. Here are a few things you can ask once it's running:";
+      actionMode = "copy";
+      foot = "No API key or subscription needed. Everything runs locally on your hardware.";
+    }
+  } else {
+    const claudes = ((m && m.models) || []).filter(x => !x.local);
+    const hasKey = claudes.some(x => x.ready);
+    if (activeIsClaude) {
+      title = `Ready with Claude on ${dsBadge}`;
+      meta = curModel ? curModel.label : "Claude API";
+      sub = "Click a prompt below to drop it into the chat box, or describe what you want to predict.";
+      actionMode = "fill";
+      foot = "Patient rows never leave your computer. Only column summaries and aggregate results are sent to Anthropic.";
+    } else if (hasKey) {
+      title = `Claude API ready for ${dsBadge}`;
+      meta = "API key configured";
+      sub = `Click "Use Claude API" above to chat right inside ClinTAB-ML. Here are a few prompts you can try:`;
+      actionMode = "copy";
+      foot = "Patient rows never leave your computer. Only column summaries and aggregate results are sent to Anthropic.";
+    } else {
+      title = `Chat here with a Claude API key`;
+      meta = "API key not set";
+      sub = "Set ANTHROPIC_API_KEY in your terminal and restart ClinTAB-ML to chat directly here, or switch to Connect your AI app above to use an existing subscription.";
+      actionMode = "copy";
+      foot = "When enabled, patient rows still stay on your computer. Only aggregate summaries are sent to Anthropic.";
+    }
+  }
+
+  const actLabel = actionMode === "fill" ? "Use prompt" : "Copy";
+  const cardsHtml = prompts.map((p, i) => `
+    <button type="button" class="prompt-card" data-prompt-idx="${i}" data-prompt-mode="${actionMode}">
+      <span class="prompt-card-top">
+        <span class="prompt-kicker">${esc(p.kicker)}</span>
+        <span class="prompt-act">${actLabel}</span>
+      </span>
+      <span class="prompt-text">${esc(p.text)}</span>
+    </button>`).join("");
+
+  log.innerHTML = `<div class="starter-panel">
+    <div class="starter-head">
+      <div class="starter-title">${title}</div>
+      ${meta ? `<span class="starter-meta">${esc(meta)}</span>` : ""}
+    </div>
+    <p class="starter-sub">${sub}</p>
+    <div class="prompt-grid">${cardsHtml}</div>
+    ${foot ? `<div class="starter-foot"><span>${esc(foot)}</span></div>` : ""}
+  </div>`;
+
+  log.querySelectorAll(".prompt-card").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const item = prompts[Number(btn.dataset.promptIdx)];
+      if (!item) return;
+      if (btn.dataset.promptMode === "fill" && $("chatText")) {
+        const box = $("chatText");
+        box.value = item.text;
+        box.focus();
+        box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } else {
+        navigator.clipboard.writeText(item.text).then(() => {
+          btn.classList.add("copied");
+          const act = btn.querySelector(".prompt-act");
+          if (act) act.textContent = "Copied";
+          toast("Prompt copied. Paste it into your AI app.", "ok");
+          setTimeout(() => {
+            btn.classList.remove("copied");
+            if (act) act.textContent = "Copy";
+          }, 1800);
+        }, () => toast("Could not copy to clipboard.", "err"));
+      }
+    });
+  });
+}
+
+// Collapse any open locked protocol so incoming prompts and results stay front and center.
+function collapseLockedProtocols() {
+  const log = $("chatLog");
+  if (!log) return;
+  log.querySelectorAll("details.proto-collapse[data-plan-wrap][open]").forEach(d => { d.open = false; });
+}
+
+// Collapse modeling result cards (validation, stability, test) once follow-up review prompts run.
+function collapseTestResults() {
+  const log = $("chatLog");
+  if (!log) return;
+  log.querySelectorAll("details.proto-collapse[data-run-card][open]").forEach(d => { d.open = false; });
+}
+
+function _wrapRunCard(card, { title, badge = "", badgeCls = "", meta = "", kind, replay }) {
+  const det = el("details", { className: "proto-collapse" + (replay ? "" : " result-reveal") });
+  det.dataset.runCard = kind;
+  det.open = true;
+  const badgeHtml = badge ? `<span class="crit-pill ${esc(badgeCls || "neutral")}">${esc(badge)}</span>` : "";
+  const metaHtml = meta ? `<span class="proto-col-meta">${esc(meta)}</span>` : "";
+  det.appendChild(el("summary", {}, `
+    <span class="proto-col-left">
+      <span class="proto-col-chev" aria-hidden="true">&#9656;</span>
+      <span class="proto-col-title">${esc(title)}</span>
+      ${badgeHtml}
+      ${metaHtml}
+    </span>
+    <span class="proto-col-toggle"><span class="lbl-show">Show</span><span class="lbl-hide">Hide</span></span>
+  `));
+  det.appendChild(card);
+  return det;
+}
+
+function _bestTestHeadline(models, task) {
+  const valid = (models || []).filter(m => m && !m.error && m.metrics);
+  if (!valid.length) return "";
+  const metricKey = task === "binary" ? "AUROC" : task === "continuous" ? "R2" : "MacroF1";
+  const scored = valid.filter(m => isNum(m.metrics[metricKey]));
+  if (!scored.length) return `${valid.length} model${valid.length === 1 ? "" : "s"}`;
+  const best = scored.reduce((a, b) => (b.metrics[metricKey] > a.metrics[metricKey] ? b : a));
+  const extra = valid.length > 1 ? ` (${valid.length} models)` : "";
+  return `${best.model || best.name} ${fmt(best.metrics[metricKey], 3)} ${metricKey}${extra}`;
+}
+
+// Stream a calm bot-style message word-by-word, then gently reveal follow-up prompt actions.
+function appendBotPrompt(message, opts = {}) {
+  const log = $("chatLog");
+  if (!log) return null;
+  if (opts.replaceKind) {
+    log.querySelectorAll(`.bot-prompt[data-bot-kind="${opts.replaceKind}"]`).forEach(n => n.remove());
+  }
+  const card = el("div", { className: "bot-prompt" });
+  if (opts.kind) card.dataset.botKind = opts.kind;
+
+  const p = el("p", { className: "bot-say" });
+  card.appendChild(p);
+
+  const actions = el("div", { className: "bot-actions" });
+  const prompts = opts.prompts || [];
+  const inAppFill = !!opts.fillInput;
+  if (opts.asGrid && prompts.length) {
+    const grid = el("div", { className: "prompt-grid" });
+    prompts.forEach(item => {
+      const text = typeof item === "string" ? item : item.text;
+      const kicker = (typeof item === "object" && item.kicker) || "Prompt";
+      const doneTag = (typeof item === "object" && item.done) ? " · Ran" : "";
+      const btnLbl = (typeof item === "object" && item.button) || (inAppFill ? "Use prompt" : "Copy");
+      const btn = el("button", { className: "prompt-card", type: "button" }, `
+        <span class="prompt-card-top">
+          <span class="prompt-kicker">${esc(kicker)}${doneTag ? `<span class="muted" style="font-weight:500;text-transform:none;letter-spacing:0">${esc(doneTag)}</span>` : ""}</span>
+          <span class="prompt-act">${esc(btnLbl)}</span>
+        </span>
+        <span class="prompt-text">${esc(text)}</span>`);
+      btn.onclick = () => {
+        if (inAppFill && $("chatText")) {
+          const box = $("chatText");
+          box.value = text;
+          box.focus();
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          return;
+        }
+        navigator.clipboard.writeText(text).then(() => {
+          btn.classList.add("copied");
+          const act = btn.querySelector(".prompt-act");
+          if (act) act.textContent = "Copied";
+          toast("Prompt copied. Paste it into your AI app.", "ok");
+          setTimeout(() => {
+            btn.classList.remove("copied");
+            if (act) act.textContent = btnLbl;
+          }, 1800);
+        }, () => toast("Could not copy to clipboard.", "err"));
+      };
+      grid.appendChild(btn);
+    });
+    actions.appendChild(grid);
+  } else {
+    prompts.forEach(item => {
+      const text = typeof item === "string" ? item : item.text;
+      const btnLbl = (typeof item === "object" && item.button) || (inAppFill ? "Use prompt" : "Copy");
+      const row = el("div", { className: "bot-cmd" },
+        `<span class="bot-cmd-text">${esc(text)}</span><button type="button" class="ghost sm">${esc(btnLbl)}</button>`);
+      row.querySelector("button").onclick = (ev) => {
+        if (inAppFill && $("chatText")) {
+          const box = $("chatText");
+          box.value = text;
+          box.focus();
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          return;
+        }
+        navigator.clipboard.writeText(text).then(() => {
+          ev.target.textContent = "Copied";
+          toast("Prompt copied. Paste it into your AI app.", "ok");
+          setTimeout(() => { ev.target.textContent = btnLbl; }, 1800);
+        }, () => toast("Could not copy to clipboard.", "err"));
+      };
+      actions.appendChild(row);
+    });
+  }
+  if (opts.reportJump) {
+    const foot = el("div", { className: "starter-foot" },
+      `<span>Your draft methods paragraph and full TRIPOD+AI checklist are also available in Reports.</span>
+       <button type="button" class="ghost sm">Open Reports &rarr;</button>`);
+    foot.querySelector("button").onclick = () => {
+      const nav = document.querySelector('.nav a[data-tab="reports"]');
+      if (nav) nav.click();
+    };
+    actions.appendChild(foot);
+  }
+  if (actions.children.length) card.appendChild(actions);
+
+  chatAppend(card);
+
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!opts.animate || reduce) {
+    p.textContent = message;
+    if (actions.children.length) actions.classList.add("reveal");
+    return card;
+  }
+
+  const words = String(message || "").split(/(\s+)/);
+  let idx = 0;
+  const textNode = document.createTextNode("");
+  const caret = el("span", { className: "bot-caret" });
+  caret.setAttribute("aria-hidden", "true");
+  p.appendChild(textNode);
+  p.appendChild(caret);
+
+  const step = () => {
+    if (!card.isConnected) return;
+    if (idx >= words.length) {
+      caret.remove();
+      if (actions.children.length) {
+        requestAnimationFrame(() => actions.classList.add("reveal"));
+      }
+      return;
+    }
+    textNode.nodeValue += words[idx++];
+    // Consume trailing space together with its word so pacing feels natural
+    if (idx < words.length && /^\s+$/.test(words[idx])) textNode.nodeValue += words[idx++];
+    setTimeout(step, 34);
+  };
+  setTimeout(step, 90);
+  return card;
+}
+
+// Always show one clean, stage-aware next-step prompt card at the bottom of the
+// Assistant workspace (works both live and after a page refresh, for MCP, Ollama, and Claude API).
+function renderNextStepPrompt(animate = false) {
+  const log = $("chatLog");
+  if (!log || AGENT.live) return;
+  log.querySelectorAll('.bot-prompt[data-bot-kind="next"], .bot-prompt[data-bot-kind="run-next"]').forEach(n => n.remove());
+  // Don't compete with a pending-approval plan or an empty starter panel
+  if (log.querySelector('.plan-card[data-status="awaiting_approval"]')) return;
+  const lockedPlans = Object.values(AGENT.plans || {}).filter(p => p && p.status === "locked");
+  const latestLocked = lockedPlans.length ? lockedPlans[lockedPlans.length - 1] : null;
+  const ranTools = new Set((AGENT.trail || []).filter(x => x.ok).map(x => x.tool));
+  const hasVal = ranTools.has("run_plan") || !!(latestLocked && latestLocked.run);
+  const hasStab = ranTools.has("check_stability") || !!(latestLocked && latestLocked.stability);
+  const hasTest = ranTools.has("evaluate_on_test") || !!(latestLocked && latestLocked.test);
+  const hasAudit = ranTools.has("audit_study_quality");
+  const hasSub = ranTools.has("check_subgroups");
+  const hasTripod = ranTools.has("get_tripod_report");
+
+  // If no locked plan yet and no Part 2/tool results exist, starter panel handles it
+  if (!latestLocked && !hasAudit && !hasTripod) return;
+
+  const inApp = !!AGENT.enabled;
+  const appLabel = _connectedMcpAppLabel();
+  const pid = latestLocked ? latestLocked.id : null;
+  const inTag = inApp ? "" : " in ClinTAB-ML";
+  const planRef = pid ? ` for plan ${pid}` : "";
+
+  let msg = "";
+  const prompts = [];
+  let reportJump = false;
+  let asGrid = false;
+
+  if (!latestLocked) {
+    // Pre-plan audit was run; guide cleanly to proposing a plan
+    asGrid = true;
+    msg = inApp
+      ? "Ready to move forward? Click a prompt below or describe what you want to predict:"
+      : `Ready to build a plan? Copy a prompt below into ${appLabel}:`;
+    prompts.push({ kicker: "Prediction plan", text: `Propose a leakage-free prediction plan${inTag}.` });
+    prompts.push({ kicker: "Study quality audit", text: `Audit dataset quality and sample size${inTag}.`, done: hasAudit });
+  } else if (!hasVal) {
+    // Locked plan waiting to be run
+    msg = inApp
+      ? `Protocol ${pid} is locked and ready:`
+      : `Protocol ${pid} is locked and ready. Paste this into ${appLabel} to start training your models:`;
+    prompts.push({ text: `Run approved plan ${pid}${inTag}.`, button: inApp ? "Use prompt" : "Copy prompt" });
+  } else if (!hasTest) {
+    // Validation done: 3 clean next-step cards
+    asGrid = true;
+    msg = inApp
+      ? "Validation is done. Pick a next step below to check your analysis or score the test set:"
+      : `Validation is done. Copy a prompt below into ${appLabel} to check stability, audit quality, or score the held-out test set:`;
+    prompts.push({ kicker: "Split stability", text: `Check split stability for the top model${planRef}${inTag}.`, done: hasStab });
+    prompts.push({ kicker: "Study quality audit", text: `Audit study quality and calibration${planRef}${inTag}.`, done: hasAudit });
+    prompts.push({ kicker: "Held-out test set", text: `Evaluate approved plan ${pid} on the held-out test set${inTag}.` });
+  } else {
+    // Test set scored and locked: clean post-analysis review cards
+    asGrid = true;
+    reportJump = true;
+    msg = inApp
+      ? "Check how solid your analysis is with the review prompts below:"
+      : `Check how solid your analysis is. Copy a prompt below into ${appLabel}:`;
+    prompts.push({ kicker: "Study quality audit", text: `Run a full study quality audit${planRef}${inTag}.`, done: hasAudit });
+    prompts.push({ kicker: "Subgroup fairness", text: `Check subgroup performance by sex and by age${planRef}${inTag}.`, done: hasSub });
+  }
+
+  appendBotPrompt(msg, {
+    kind: "next", replaceKind: "next", animate,
+    fillInput: inApp, prompts, reportJump, asGrid,
+  });
+}
+
+$("agentSetup").addEventListener("toggle", () => { AGENT.setupTouched = true; });
+$("setupModeSeg").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-setup-mode]");
+  if (!b) return;
+  AGENT.setupMode = b.dataset.setupMode;
+  renderSetupPanel();
+  renderEmptyWorkspace();
+  renderNextStepPrompt(false);
+});
+$("agentSetupBody").addEventListener("change", (e) => {
+  const sel = e.target.closest(".setup-model-select");
+  if (!sel) return;
+  sel.disabled = true;
+  _switchAgentModel(sel.value);
+});
+$("agentSetupBody").addEventListener("click", async (e) => {
+  const actBtn = e.target.closest("[data-mcp-action]");
+  if (actBtn && AGENT.mcp) {
+    const cid = actBtn.dataset.mcpId, action = actBtn.dataset.mcpAction;
+    const label = ((AGENT.mcp.clients || []).find(c => c.id === cid) || {}).label || cid;
+    actBtn.disabled = true;
+    const r = await jpost("/api/agent/mcp-install", { client: cid, action });
+    if (r.error) {
+      actBtn.disabled = false;
+      toast(r.error, "err");
+      return;
+    }
+    if (r.config) { AGENT.mcp = r.config; renderSetupPanel(); renderEmptyWorkspace(); renderNextStepPrompt(false); }
+    toast(action === "connect"
+      ? `Connected ${label}. Restart ${label} to start using ClinTAB-ML.`
+      : `Disconnected ${label}. Restart ${label} to apply.`, "ok");
+    return;
+  }
+  const manualPick = e.target.closest("[data-mcp-manual-pick]");
+  if (manualPick && AGENT.mcp) {
+    AGENT.mcpClient = manualPick.dataset.mcpManualPick;
+    AGENT.mcpManualOpen = true;
+    renderSetupPanel();
+    return;
+  }
+  const tab = e.target.closest("[data-mcp-client]");
+  if (tab && AGENT.mcp) {
+    AGENT.mcpClient = tab.dataset.mcpClient;
+    renderSetupPanel();
+    return;
+  }
+  const cp = e.target.closest("[data-mcp-copy]");
+  if (cp && AGENT.mcp) {
+    const cur = (AGENT.mcp.clients || []).find(c => c.id === AGENT.mcpClient);
+    const text = cp.dataset.mcpCopy === "alt" ? (cur && cur.alt_snippet) : (cur && cur.snippet);
+    if (text) {
+      navigator.clipboard.writeText(text).then(
+        () => toast("Config copied.", "ok"),
+        () => toast("Could not copy to clipboard.", "err")
+      );
+    }
+    return;
+  }
+  const recheck = e.target.closest("[data-setup-recheck]");
+  if (recheck) { recheck.disabled = true; await initAssistant(); return; }
+  const act = e.target.closest("[data-setup-activate]");
+  if (act) {
+    const sel = $("agentSetupBody").querySelector(".setup-model-select");
+    if (sel) { act.disabled = true; await _switchAgentModel(sel.value); }
+  }
 });
 
 async function initAssistant() {
-  const [st, d, m] = await Promise.all([jget("/api/agent/status"), jget("/api/agent/history"),
-                                        jget("/api/agent/models")]);
-  const off = $("agentOff"), main = $("agentMain");
+  const [st, d, m, mcp] = await Promise.all([jget("/api/agent/status"), jget("/api/agent/history"),
+                                             jget("/api/agent/models"), jget("/api/agent/mcp-config")]);
+  const off = $("agentOff"), main = $("agentMain"), comp = $("chatComposer");
+  AGENT.status = st; AGENT.models = m; AGENT.mcp = mcp;
   AGENT.enabled = !!st.enabled;
-  renderModelPicker(m, st);
-  const plans = d.plans || [];
-  // without the in-app assistant the tab still shows plans from an outside
-  // assistant (mcp server), so a person can approve them here
-  if (st.error || !st.has_data || (!st.enabled && !plans.length)) {
+  AGENT.datasetName = st.dataset_name || (d && d.dataset_name) || null;
+  renderMcpStatus(st.mcp_status || (d && d.mcp_status));
+  const plans = (d && d.plans) || [];
+  const events = (d && d.events) || [];
+  syncPendingPlanAlert(plans);
+  // Collapse setup automatically once a plan/activity is present or MCP/in-app is ready
+  const hasWaitingPlan = plans.some(p => p.status === "awaiting_approval");
+  const anyMcpConfigured = ((mcp && mcp.clients) || []).some(c => c.installed && c.matches);
+  const mcpLive = !!((st.mcp_status || {}).connected);
+  if (hasWaitingPlan) {
+    $("agentSetup").open = false;
+  } else if (!AGENT.setupTouched) {
+    const alreadyWorking = st.has_data && (plans.length > 0 || events.length > 0 || st.enabled || mcpLive || anyMcpConfigured);
+    $("agentSetup").open = !alreadyWorking;
+  }
+  renderSetupPanel();
+
+  if (st.error) {
     main.style.display = "none"; off.style.display = "block";
-    off.innerHTML = !st.has_data && !st.error
-      ? `<p class="muted" style="margin:0 0 10px">Upload a dataset first, or load the demo data, on the Data Upload tab. You don't need to confirm it: the assistant's plan sets the cohort, split and missing-data handling.</p>
-         <button onclick="goToUpload()">Go to Data Upload</button>`
-      : notice("warn", `<b>The assistant isn't available.</b> ${esc(st.error || st.reason || "")}<br>
-         Everything else in the app works without it.`);
+    off.innerHTML = notice("warn", esc(st.error));
+    return;
+  }
+  if (!st.has_data) {
+    main.style.display = "none"; off.style.display = "block";
+    off.innerHTML = `<p class="muted" style="margin:0 0 10px">Upload a dataset first, or load the demo data, on the Data Upload tab. You don't need to confirm it: the assistant's plan sets the cohort, split and missing-data handling.</p>
+      <button onclick="goToUpload()">Go to Data Upload</button>`;
     return;
   }
   off.style.display = "none"; main.style.display = "block";
+  // Adaptive workspace: hide dead chat composer completely when working via MCP
+  if (comp) comp.style.display = AGENT.enabled ? "block" : "none";
   $("agentPrivacy").textContent = st.privacy || "";
+
   const log = $("chatLog");
-  log.innerHTML = ""; AGENT.toolLine = null; AGENT.plans = {}; AGENT.live = null;
-  AGENT.nEvents = isNum(d.n_events) ? d.n_events : (d.events || []).length;
+  log.innerHTML = ""; AGENT.toolLine = null; AGENT.plans = {}; AGENT.live = null; AGENT.trail = [];
+  AGENT.nEvents = isNum(d.n_events) ? d.n_events : events.length;
   plans.forEach(p => { AGENT.plans[p.id] = p; });
-  if (!st.enabled) {
-    log.appendChild(el("div", { className: "chat-card" }, notice("warn",
-      `<b>The in-app assistant is off.</b> ${esc(st.reason || "")} Plans proposed by an outside assistant (MCP) still show here for you to approve.`)));
-  }
-  (d.events || []).forEach(ev => agentEvent(ev, true));
+  events.forEach(ev => agentEvent(ev, true));
   // plans no chat message shows (proposed through the mcp server)
-  // (plans from before the last "Start over" stay in the log and Reports, not here)
   plans.filter(p => !log.querySelector(`.plan-card[data-plan="${p.id}"]`) && p.status !== "superseded"
                     && (p.created || 0) > (d.cleared_at || 0))
     .forEach(p => chatAppend(renderPlanCard(p)));
-  if (!log.children.length) {
-    log.innerHTML = `<div class="chat-empty">Tell the assistant what you'd like to predict and when the prediction would be made. For the demo data, try: <i>"Build a model for 30-day readmission after total hip or knee replacement, to use before surgery."</i></div>`;
-  }
+  // Put any awaiting-approval plan right at the top of the workspace so it is immediately visible
+  const awaitingCard = log.querySelector('.plan-card[data-status="awaiting_approval"]');
+  const awaitingNode = awaitingCard && (awaitingCard.closest("[data-plan-wrap]") || awaitingCard);
+  if (awaitingNode && log.firstElementChild !== awaitingNode) log.prepend(awaitingNode);
+  renderActivityTrail();
+  renderEmptyWorkspace();
+  renderNextStepPrompt(false);
   setAgentBusy(!!d.busy);
-  log.scrollTop = log.scrollHeight;
 }
 
 function setAgentBusy(on) {
   AGENT.busy = on;
   const off = !AGENT.enabled;
   $("chatSend").disabled = on || off; $("chatText").disabled = on || off; $("chatReset").disabled = on || off;
-  $("agentModel").disabled = on;
+  document.querySelectorAll(".setup-model-select").forEach(s => { s.disabled = on; });
   $("chatSend").textContent = on ? "Working…" : "Send";
 }
 
 function chatAppend(node) {
   const log = $("chatLog");
-  const empty = log.querySelector(".chat-empty"); if (empty) empty.remove();
+  const empty = log.querySelector(".chat-empty, .starter-panel"); if (empty) empty.remove();
   log.appendChild(node);
-  log.scrollTop = log.scrollHeight;
   return node;
 }
 
 function agentEvent(ev, replay = false) {
   const t = ev.event;
   if (t === "user") {
+    if (!ev.approval) collapseTestResults();
     chatAppend(el("div", { className: "chat-msg user" + (ev.approval ? " approval" : "") }, esc(ev.text)));
   } else if (t === "assistant") {
     chatAppend(el("div", { className: "chat-msg assistant" }, mdLite(ev.text)));
@@ -2449,6 +3257,10 @@ function agentEvent(ev, replay = false) {
   } else if (t === "check") {
     chatAppend(el("div", { className: "chat-card" }, notice("warn", esc(ev.text))));
   } else if (t === "tool_start") {
+    if (["audit_study_quality", "check_subgroups", "get_tripod_report", "get_methods_text"].includes(ev.tool)) {
+      collapseTestResults();
+    }
+    if (AGENT.toolLine && AGENT.toolLine.isConnected) AGENT.toolLine.remove();
     AGENT.toolLine = chatAppend(el("div", { className: "chat-tool running" },
       `<span class="dot"></span><span class="txt">${esc(ev.label || ev.tool)}…</span>${viaTag(ev)}`));
   } else if (t === "tool_progress") {
@@ -2456,24 +3268,138 @@ function agentEvent(ev, replay = false) {
   } else if (t === "tool_live") {
     liveTraining(ev);
   } else if (t === "tool_done") {
-    const sum = ev.display && ev.display.summary;
-    const line = AGENT.toolLine || chatAppend(el("div", { className: "chat-tool" }, `<span class="dot"></span><span class="txt"></span>${viaTag(ev)}`));
-    line.className = "chat-tool";
-    line.querySelector(".txt").textContent = (ev.label || ev.tool) + (sum ? ": " + sum : "");
+    if (AGENT.toolLine && AGENT.toolLine.isConnected) AGENT.toolLine.remove();
     AGENT.toolLine = null;
+    const sum = ev.display && ev.display.summary;
+    AGENT.trail.push({
+      tool: ev.tool, label: ev.label || ev.tool, ok: true,
+      detail: (ev.label || ev.tool) + (sum ? ": " + sum : ""),
+    });
+    renderActivityTrail();
     renderToolDisplay(ev.tool, ev.display || {}, replay);
   } else if (t === "tool_error") {
-    const line = AGENT.toolLine || chatAppend(el("div", {}, `<span class="dot"></span><span class="txt"></span>${viaTag(ev)}`));
-    line.className = "chat-tool err";
-    line.querySelector(".txt").textContent = ev.text;
+    if (AGENT.toolLine && AGENT.toolLine.isConnected) AGENT.toolLine.remove();
     AGENT.toolLine = null;
+    AGENT.trail.push({ tool: ev.tool, label: ev.tool || "Step", ok: false, detail: ev.text });
+    renderActivityTrail();
+    // Surface real errors inline unless it's an internal propose_plan retry during replay
+    if (ev.tool !== "propose_plan") {
+      chatAppend(el("div", { className: "chat-card" }, notice("err", esc(ev.text))));
+    }
   } else if (t === "error") {
     chatAppend(el("div", { className: "chat-card" }, notice("err", esc(ev.text))));
   } else if (t === "done") {
+    if (AGENT.toolLine && AGENT.toolLine.isConnected) AGENT.toolLine.remove();
+    AGENT.toolLine = null;
     setAgentBusy(false);
     refreshPlanCards();
     refreshAssistantTabs();
   }
+}
+
+const AUDIT_STATUS_LBL = { sound: "Sound", caution: "Caution", concern: "Needs attention", not_run: "Not run yet" };
+
+function renderAuditCard(d) {
+  const metaBits = [];
+  if (d.plan_id) metaBits.push(`Protocol ${d.plan_id}`);
+  const h = d.highlights || {};
+  if (h.best_model) metaBits.push(`${h.best_model} (${h.eval_split || "validation"})`);
+  const rows = (d.domains || []).map(dom => {
+    const st = dom.status || "not_run";
+    const lbl = AUDIT_STATUS_LBL[st] || st;
+    const pts = (dom.findings || []).map(f => `<li>${esc(f)}</li>`).join("");
+    return `<div class="audit-row">
+      <div class="audit-row-top">
+        <span class="audit-row-title">${esc(dom.title)}</span>
+        <span class="crit-pill ${esc(st)}">${esc(lbl)}</span>
+      </div>
+      ${pts ? `<ul class="audit-findings">${pts}</ul>` : ""}
+    </div>`;
+  }).join("");
+  const steps = (d.next_steps || []).map(s => `<li>${esc(s)}</li>`).join("");
+  const card = el("div", { className: "chat-card" }, `
+    <div class="crit-head">
+      <div>
+        <h4>Study quality audit</h4>
+        ${metaBits.length ? `<div class="crit-meta">${esc(metaBits.join(" · "))}</div>` : ""}
+      </div>
+      <span class="crit-pill ${esc(d.overall || "neutral")}">${esc(d.overall_label || d.overall || "Reviewed")}</span>
+    </div>
+    <div class="audit-rows">${rows}</div>
+    <div class="audit-foot">
+      ${steps ? `<div class="audit-next"><div class="audit-next-lbl">Suggested next steps</div><ul>${steps}</ul></div>` : "<div></div>"}
+      <button type="button" class="ghost sm audit-reports-btn">Open Reports &rarr;</button>
+    </div>`);
+  const btn = card.querySelector(".audit-reports-btn");
+  if (btn) btn.onclick = () => { const nav = document.querySelector('.nav a[data-tab="reports"]'); if (nav) nav.click(); };
+  return card;
+}
+
+function renderSubgroupCard(d) {
+  const binary = d.task === "binary";
+  const rows = d.subgroups || [];
+  let tbl = "";
+  if (binary) {
+    const body = rows.map(r => {
+      if (r.suppressed) {
+        return `<tr class="row-suppressed"><td>${esc(r.group)}</td><td>${esc(r.n)}</td><td>—</td>
+          <td colspan="6">${esc(r.reason || "Suppressed (<5 patients or events)")}</td></tr>`;
+      }
+      const x = r.metrics || {}, ci = x.CI95 || {};
+      return `<tr><td><b>${esc(r.group)}</b></td><td>${esc(r.n)}</td><td>${esc(r.events)}</td>
+        <td>${ciHtml(x.AUROC, ci.AUROC, 3)}</td><td>${fmt(x.CalibrationSlope, 2)}</td>
+        <td>${fmt(x.OE_ratio, 2)}</td><td>${fmt(x.Brier, 3)}</td>
+        <td>${fmt(x.Sensitivity, 3)}</td><td>${fmt(x.Specificity, 3)}</td></tr>`;
+    }).join("");
+    tbl = `<table><tr><th>Subgroup</th><th>N</th><th>Events</th><th>AUROC (95% CI)</th>
+      <th>Cal. slope</th><th>O:E</th><th>Brier</th><th>Sens.</th><th>Spec.</th></tr>${body}</table>`;
+  } else {
+    const keys = [...new Set(rows.flatMap(r => Object.keys(r.metrics || {}).filter(k => isNum((r.metrics || {})[k]) && k !== "N")))];
+    const body = rows.map(r => {
+      if (r.suppressed) {
+        return `<tr class="row-suppressed"><td>${esc(r.group)}</td><td>${esc(r.n)}</td>
+          <td colspan="${Math.max(keys.length, 1)}">${esc(r.reason || "Suppressed (<5 patients)")}</td></tr>`;
+      }
+      return `<tr><td><b>${esc(r.group)}</b></td><td>${esc(r.n)}</td>${keys.map(k => `<td>${fmt((r.metrics || {})[k], 3)}</td>`).join("")}</tr>`;
+    }).join("");
+    tbl = `<table><tr><th>Subgroup</th><th>N</th>${keys.map(k => `<th>${esc(k)}</th>`).join("")}</tr>${body}</table>`;
+  }
+  const metaParts = [d.model, `${d.split || "validation"} split`];
+  if (isNum(d.auroc_spread)) metaParts.push(`AUROC spread ${fmt(d.auroc_spread, 3)}`);
+  const noteHtml = d.status === "warn" ? notice("warn", esc(d.verdict))
+    : d.verdict ? `<div class="small muted" style="margin-bottom:8px">${esc(d.verdict)}</div>` : "";
+  return el("div", { className: "chat-card" }, `
+    <div class="crit-head">
+      <h4>Subgroup performance: ${esc(d.column)}</h4>
+      <span class="crit-meta">${esc(metaParts.join(" · "))}</span>
+    </div>
+    ${noteHtml}
+    <div class="scrollx">${tbl}</div>`);
+}
+
+function renderTripodCard(d) {
+  const s = d.counts || (typeof d.summary === "object" && d.summary) || {};
+  const missing = d.missing_items || [];
+  const listHtml = missing.length
+    ? `<ul class="tripod-missing">${missing.map(i =>
+        `<li><b>${esc(i.id.replace(/_/g, " "))}</b>${i.note ? `: ${esc(i.note)}` : ` (${esc(i.section)})`}</li>`
+      ).join("")}</ul>`
+    : `<div class="small" style="color:#23774a">All log-verifiable TRIPOD+AI items have evidence in this session.</div>`;
+  const card = el("div", { className: "chat-card" }, `
+    <div class="crit-head">
+      <h4>TRIPOD+AI coverage</h4>
+      <button type="button" class="ghost sm tripod-reports-btn">Full checklist in Reports &rarr;</button>
+    </div>
+    <div class="tripod-counts">
+      <span><b>${esc(s.found ?? 0)}</b> logged</span>
+      <span><b>${esc(s.not_found ?? 0)}</b> missing</span>
+      <span><b>${esc(s.not_applicable ?? 0)}</b> N/A</span>
+      <span><b>${esc(s.manual_review ?? 0)}</b> manual review</span>
+    </div>
+    ${listHtml}`);
+  const btn = card.querySelector(".tripod-reports-btn");
+  if (btn) btn.onclick = () => { const nav = document.querySelector('.nav a[data-tab="reports"]'); if (nav) nav.click(); };
+  return card;
 }
 
 function renderStabilityCard(d) {
@@ -2559,7 +3485,7 @@ function renderTrainAssistant(r) {
     `<h3>Trained by the assistant under plan ${esc(r.plan.id)} <span class="tag">assistant</span></h3>
      <p class="hint" style="margin-top:0">The locked plan you approved, and the models it trained.
        Model Testing has their test results.</p>${staleNote(r)}`);
-  panel.appendChild(renderPlanCard(r.plan));
+  panel.appendChild(renderPlanCard(r.plan, { hideAudit: true, noCollapse: true }));
   panel.appendChild(renderValidationCard(r.validation));
   if (r.stability) panel.appendChild(renderStabilityCard(r.stability));
   panel.appendChild(el("div", { className: "flex assist-next" },
@@ -2593,40 +3519,97 @@ function viaTag(ev) {
   return ev && ev.via ? ` <span class="muted small">(outside assistant, ${esc(ev.via)})</span>` : "";
 }
 
+function _latestLockedPlanId() {
+  const locked = Object.values(AGENT.plans || {}).filter(p => p && p.status === "locked");
+  return locked.length ? locked[locked.length - 1].id : null;
+}
+
 function renderToolDisplay(tool, d, replay) {
   if (tool === "propose_plan" && d.plan) {
     const rec = AGENT.plans[d.plan.id] || d.plan;
     AGENT.plans[rec.id] = rec;
     chatAppend(renderPlanCard(rec));
+    renderActivityTrail();
   } else if (d.kind === "validation") {
+    collapseLockedProtocols();
     const card = renderResultCard("Validation results",
       "From the validation patients, which also tuned the models and chose the threshold, so these run a little high.",
       d.models.map(m => ({ name: m.model, metrics: m.metrics })), d.task,
       d.models.map(m => m.importance_png).filter(Boolean), d.errors);
-    // the finished card takes the place of the live table
-    if (AGENT.live && AGENT.live.card.isConnected) AGENT.live.card.replaceWith(card);
-    else chatAppend(card);
+    const wrapped = _wrapRunCard(card, {
+      title: "Validation results",
+      meta: _bestTestHeadline(d.models, d.task),
+      kind: "validation", replay,
+    });
+    if (AGENT.live && AGENT.live.card.isConnected) AGENT.live.card.replaceWith(wrapped);
+    else chatAppend(wrapped);
     AGENT.live = null;
-    // the tabs turn green once they can show these results (refreshAssistantTabs)
-    if (!replay) {   // the plan confirmed a new split: other tabs now see it
+    if (!replay) {
       jget("/api/session").then(s => applySessionMeta(s.active ? s.meta : null));
       dataChanged();
+      renderNextStepPrompt(true);
     }
   } else if (d.kind === "stability") {
-    chatAppend(renderStabilityCard(d));
+    collapseLockedProtocols();
+    const card = renderStabilityCard(d);
+    const auc = (d.distribution || {}).AUROC;
+    const med = auc && isNum(auc.median) ? `median ${fmt(auc.median, 3)} AUROC` : "";
+    const meta = [d.model, med].filter(Boolean).join(" · ");
+    const badge = d.status === "pass" ? "Pass" : d.status === "warn" ? "Caution" : "Info";
+    const badgeCls = d.status === "pass" ? "sound" : d.status === "warn" ? "caution" : "neutral";
+    chatAppend(_wrapRunCard(card, {
+      title: "Split stability", badge, badgeCls, meta,
+      kind: "stability", replay,
+    }));
+    if (!replay) renderNextStepPrompt(true);
   } else if (d.kind === "test") {
-    chatAppend(renderTestCard(d));
+    collapseLockedProtocols();
+    const card = renderTestCard(d);
+    chatAppend(_wrapRunCard(card, {
+      title: "Test set results",
+      meta: _bestTestHeadline(d.models, d.task),
+      kind: "test", replay,
+    }));
+    if (!replay) renderNextStepPrompt(true);
   } else if (d.kind === "methods") {
-    chatAppend(el("div", { className: "chat-card" },
-      `<h4>Methods paragraph</h4><div class="paper" style="max-width:none;padding:18px 22px"><p>${esc(d.text)}</p></div>`));
+    collapseLockedProtocols();
+    collapseTestResults();
+    const card = el("div", { className: "chat-card" + (replay ? "" : " result-reveal") },
+      `<h4>Methods paragraph</h4><div class="paper" style="max-width:none;padding:18px 22px"><p>${esc(d.text)}</p></div>`);
+    chatAppend(card);
+    if (!replay) renderNextStepPrompt(false);
+  } else if (d.kind === "audit") {
+    collapseLockedProtocols();
+    collapseTestResults();
+    const card = renderAuditCard(d);
+    if (!replay) card.classList.add("result-reveal");
+    chatAppend(card);
+    if (!replay) renderNextStepPrompt(true);
+  } else if (d.kind === "subgroups") {
+    collapseLockedProtocols();
+    collapseTestResults();
+    const card = renderSubgroupCard(d);
+    if (!replay) card.classList.add("result-reveal");
+    chatAppend(card);
+    if (!replay) renderNextStepPrompt(true);
+  } else if (d.kind === "tripod") {
+    collapseLockedProtocols();
+    collapseTestResults();
+    const card = renderTripodCard(d);
+    if (!replay) card.classList.add("result-reveal");
+    chatAppend(card);
+    if (!replay) renderNextStepPrompt(true);
   }
 }
 
 // run_plan's models as they train: one row each, filled in when it finishes
 function liveTraining(ev) {
   if (ev.live === "start") {
+    collapseLockedProtocols();
+    const log = $("chatLog");
+    if (log) log.querySelectorAll('.bot-prompt[data-bot-kind="next"], .bot-prompt[data-bot-kind="run-next"]').forEach(n => n.remove());
     AGENT.live = { task: ev.task, order: ev.models || [], rows: {},
-      card: chatAppend(el("div", { className: "chat-card" })) };
+      card: chatAppend(el("div", { className: "chat-card result-reveal" })) };
     AGENT.live.order.forEach(m => { AGENT.live.rows[m] = { status: "waiting" }; });
   }
   const L = AGENT.live;
@@ -2688,62 +3671,242 @@ function renderResultCard(title, note, models, task, images, errors) {
      ${images.length ? `<div class="chat-imgs">${images.map(src => `<img src="${imgSrc(src)}" alt="">`).join("")}</div>` : ""}`);
 }
 
-function renderPlanCard(rec) {
+const PHASE_ORDER = ["baseline", "pre_procedure", "intra_procedure", "post_procedure", "discharge", "follow_up"];
+
+function renderPlanCard(rec, opts = {}) {
   const locked = rec.status === "locked";
   const p = locked && rec.final_plan ? rec.final_plan : rec.plan;
   const f = rec.facts || {};
-  const card = el("div", { className: "chat-card plan-card " + rec.status });
+  const card = el("div", { className: "chat-card plan-card study-sheet " + rec.status });
   card.dataset.plan = rec.id; card.dataset.status = rec.status;
-  const preds = (p.predictors || []).map(x =>
-    `<li><b>${esc(x.column)}</b> <span class="muted">(${esc(TIMING_LABEL[x.available_at] || x.available_at)})</span>${x.reason ? ": " + esc(x.reason) : ""}</li>`).join("");
-  const miss = Object.entries(p.missing || {}).map(([c, m]) => `${esc(c)}: ${esc(MISSING_LABEL[m] || m)}`).join("; ");
-  const sp = p.split || {};
-  const outcomeTxt = esc(p.outcome) + (f.positive_class != null
-    ? ` <span class="muted">(event = ${esc(f.positive_class)}${isNum(f.prevalence) ? ", " + fmtPct(f.prevalence) + "% of patients" : ""})</span>` : "");
-  const sizeTxt = isNum(f.training_patients)
-    ? `About ${f.training_patients.toLocaleString()} training patients, ${f.training_events} events, ${f.n_parameters} parameters (${f.events_per_parameter} events per parameter). Riley minimum: ${f.riley_min_patients.toLocaleString()} patients, assuming a C-statistic of ${f.riley_c_statistic_assumed}.` : "";
-  const sc = p.success_criteria || {};
-  const scTxt = [isNum(sc.min_auroc) ? `AUROC at least ${sc.min_auroc}` : "",
-    Array.isArray(sc.calibration_slope) ? `calibration slope ${sc.calibration_slope[0]} to ${sc.calibration_slope[1]}` : ""].filter(Boolean).join("; ");
-  const thr = p.threshold_method ? esc(p.threshold_method) + (p.threshold_target != null ? ` (target ${esc(p.threshold_target)})` : "") : "";
-  let html = `<h4>Plan ${esc(rec.id)}: ${esc(p.title)} <span class="plan-status ${esc(rec.status)}">${esc(PLAN_STATUS[rec.status] || rec.status)}</span></h4>
-    ${fromMcp(rec) ? `<div class="small muted">Proposed by an outside assistant through the MCP server.</div>` : ""}
-    <div>${esc(p.question)}</div>
-    <div class="plan-grid">
-      <div class="k">Outcome</div><div>${outcomeTxt}</div>
-      <div class="k">Prediction made</div><div>${esc(TIMING_LABEL[p.prediction_time] || p.prediction_time)}</div>
-      <div class="k">Patients</div><div>${isNum(f.n_patients) ? f.n_patients.toLocaleString() + " in the cohort" : ""}${(f.cohort_lines || []).length ? `<ul>${f.cohort_lines.map(l => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}</div>
-      <div class="k">Predictors</div><div><ul>${preds}</ul></div>
-      ${miss ? `<div class="k">Missing data</div><div>${miss}</div>` : ""}
-      <div class="k">Split</div><div>${esc(sp.method)} ${(sp.ratios || []).map(r => Math.round(r * 100)).join("/")}, seed ${esc(sp.seed)}</div>
-      <div class="k">Models</div><div>${(p.models || []).map(esc).join(", ")}</div>
-      ${thr ? `<div class="k">Threshold</div><div>${thr}</div>` : ""}
-      ${scTxt ? `<div class="k">Good enough if</div><div>${esc(scTxt)}</div>` : ""}
-      ${sizeTxt ? `<div class="k">Sample size</div><div>${esc(sizeTxt)}</div>` : ""}
-    </div>`;
-  if (p.rationale) html += `<div class="small muted" style="margin-bottom:8px">${esc(p.rationale)}</div>`;
-  html += noticeList("warn", rec.warnings, (rec.warnings || []).length > 1 ? "Things to check" : "");
+
+  // Map predictor-specific missingness warnings onto their predictor rows so there's no redundant banner
+  const colMissWarn = {};
+  const remainingWarnings = [];
+  (rec.warnings || []).forEach(w => {
+    const m = /^([A-Za-z0-9_.\-]+)\s+is missing for\s+(\d+(?:\.\d+)?%)/i.exec(String(w || "").trim());
+    if (m && (p.predictors || []).some(pr => pr.column === m[1])) {
+      colMissWarn[m[1]] = { pct: m[2], full: w, suggestFlag: /impute_indicator/i.test(w) };
+    } else {
+      remainingWarnings.push(w);
+    }
+  });
+
+  // Group predictors by timing phase cleanly (side-by-side columns: Baseline | Pre-operative, etc.)
+  const groups = {};
+  (p.predictors || []).forEach(x => {
+    const key = x.available_at || "baseline";
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(x);
+  });
+  const orderedKeys = [
+    ...PHASE_ORDER.filter(k => groups[k]),
+    ...Object.keys(groups).filter(k => !PHASE_ORDER.includes(k)),
+  ];
+  const missMap = p.missing || {};
+  const predGridHtml = orderedKeys.map(key => {
+    const items = groups[key];
+    const heading = `${TIMING_TITLE[key] || key} (${items.length})`;
+    const rows = items.map(x => {
+      const mRule = missMap[x.column];
+      const mw = colMissWarn[x.column];
+      let descHtml = esc(x.reason || "—");
+      if (mw) {
+        const base = mRule ? (MISSING_LABEL[mRule] || mRule).toLowerCase() : "impute";
+        const extra = mw.suggestFlag && mRule !== "impute_indicator" ? " · consider flag" : "";
+        const pill = `<div class="pred-miss-pill" title="${esc(mw.full)}">${esc(mw.pct)} missing &middot; ${esc(base)}${esc(extra)}</div>`;
+        const cleanReason = (x.reason || "").replace(/\s*\([^)]*missing[^)]*\)\s*$/i, "").trim();
+        descHtml = cleanReason ? `<div>${esc(cleanReason)}</div>${pill}` : pill;
+      } else if (mRule) {
+        const ml = (MISSING_LABEL[mRule] || mRule).toLowerCase();
+        const hasNote = /missing|imput/i.test(x.reason || "");
+        descHtml = hasNote ? esc(x.reason) : `${esc(x.reason || "")}<span class="pred-miss-sub">&middot; ${esc(ml)}</span>`;
+      }
+      return `<div class="pred-row"><span class="pred-var">${esc(x.column)}</span><div class="pred-desc">${descHtml}</div></div>`;
+    }).join("");
+    return `<div class="pred-col"><div class="pred-col-head">${esc(heading)}</div>${rows}</div>`;
+  }).join("");
+
+  // Left column: clinical study summary + side-by-side predictors + decisions (if any) + rationale footer
+  const metaParts = [`Protocol ${rec.id}`];
+  if (isNum(f.n_patients)) metaParts.push(`${f.n_patients.toLocaleString()} patients`);
+  if (p.prediction_time) metaParts.push(TIMING_TITLE[p.prediction_time] || p.prediction_time);
+  const statusTag = locked
+    ? `<span class="plan-status locked">Locked</span>`
+    : rec.status === "superseded" ? `<span class="plan-status superseded">Superseded</span>` : "";
+  const cohortHtml = (f.cohort_lines || []).length
+    ? `<div class="proto-cohort"><b>Cohort filters</b><ul>${f.cohort_lines.map(l => `<li>${esc(l)}</li>`).join("")}</ul></div>` : "";
+
+  let leftExtra = noticeList("warn", remainingWarnings, remainingWarnings.length > 1 ? "Methodological checks" : "");
   if (locked) {
-    const picks = (rec.choices || []).map(c => `${c.question} → ${c.label}`);
-    if (picks.length) html += `<div class="plan-grid"><div class="k">Your choices</div><div><ul>${picks.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div></div>`;
-    html += `<div class="small muted">Locked. SHA-256 hash of the approved plan: <code>${esc((rec.fingerprint || "").slice(0, 16))}</code>. The assistant can only run a plan with this exact hash.</div>`;
-  } else if (rec.status === "awaiting_approval") {
-    html += (p.decisions || []).map(dec => `<div class="decision" data-dec="${esc(dec.id)}">
+    const picks = (rec.choices || []).map(c => `<li>${esc(c.question)} &rarr; ${esc(c.label)}</li>`);
+    if (picks.length) {
+      leftExtra += `<div class="proto-cohort" style="margin-top:10px"><b>Confirmed choices</b><ul>${picks.join("")}</ul></div>`;
+    }
+  } else if (rec.status === "awaiting_approval" && (p.decisions || []).length) {
+    leftExtra += (p.decisions || []).map(dec => `<div class="decision" data-dec="${esc(dec.id)}">
         <div class="q">${esc(dec.question)}</div>${dec.why ? `<div class="why">${esc(dec.why)}</div>` : ""}
-        ${dec.options.map(o => `<label><input type="radio" name="dec-${esc(rec.id)}-${esc(dec.id)}" value="${esc(o.id)}" ${o.id === dec.recommended ? "checked" : ""}>
-          <span>${esc(o.label)}${o.id === dec.recommended ? ' <span class="muted">(recommended)</span>' : ""}</span></label>`).join("")}
+        <div class="opt-cards">${dec.options.map(o => `<label class="opt-card${o.id === dec.recommended ? " selected" : ""}">
+          <input type="radio" name="dec-${esc(rec.id)}-${esc(dec.id)}" value="${esc(o.id)}" ${o.id === dec.recommended ? "checked" : ""}>
+          <span class="opt-body"><span>${esc(o.label)}</span>${o.id === dec.recommended ? '<span class="rec-badge">Recommended</span>' : ""}</span></label>`).join("")}</div>
       </div>`).join("");
-    html += `<div class="plan-problems"></div>
-      <div class="flex" style="margin-top:10px">
-        <button class="plan-approve" type="button">Approve and lock</button>
-        <button class="ghost plan-change" type="button">Ask for changes</button>
-      </div>`;
   }
-  card.innerHTML = html;
+
+  const leftFoot = p.rationale
+    ? `<div class="study-foot-note">${esc(p.rationale)}</div>`
+    : "";
+
+  const leftHtml = `<div class="study-main">
+      <div class="study-meta"><span>${esc(metaParts.join(" · "))}</span>${statusTag}</div>
+      <h4 class="study-title">${esc(p.title)}</h4>
+      <p class="study-q">${esc(p.question)}</p>
+      ${cohortHtml}
+      <div class="study-pred-grid${orderedKeys.length === 1 ? " single" : ""}">${predGridHtml}</div>
+      ${leftExtra}
+      ${leftFoot}
+    </div>`;
+
+  // Right rail: Outcome, Sample Size, Split, Models, Threshold (+ optional criteria/extra missing) + Approve / Locked integrity
+  const outcomeSubParts = [];
+  if (isNum(f.prevalence)) outcomeSubParts.push(`${fmtPct(f.prevalence)}%`);
+  else if (f.positive_class != null) outcomeSubParts.push(`event = ${f.positive_class}`);
+  if (isNum(f.training_events)) outcomeSubParts.push(`${f.training_events.toLocaleString()} train events`);
+  const outcomeSub = outcomeSubParts.join(" · ");
+
+  let sizeVal = `${(p.predictors || []).length} predictors`;
+  let sizeSub = "", sizeSubCls = "", sizeTip = "";
+  if (isNum(f.events_per_parameter)) {
+    sizeVal = `${f.events_per_parameter} EPP`;
+    if (isNum(f.n_parameters)) sizeTip = `${f.n_parameters} model parameters` + (isNum(f.riley_c_statistic_assumed) ? ` · assumed C-statistic ${f.riley_c_statistic_assumed}` : "");
+    if (isNum(f.riley_min_patients)) {
+      const okSize = isNum(f.training_patients) && f.training_patients >= f.riley_min_patients;
+      sizeSub = `${okSize ? "Meets" : "Below"} Riley min ${f.riley_min_patients.toLocaleString()}`;
+      sizeSubCls = okSize ? " ok" : " warn";
+    }
+  }
+
+  const sp = p.split || {};
+  const splitMethod = sp.method ? sp.method.charAt(0).toUpperCase() + sp.method.slice(1) : "Stratified";
+  const splitMain = `${splitMethod} ${(sp.ratios || []).map(r => Math.round(r * 100)).join(" / ")}`;
+  const splitSubParts = [];
+  if (sp.seed != null) splitSubParts.push(`Seed ${sp.seed}`);
+  if (isNum(f.training_patients)) splitSubParts.push(`~${f.training_patients.toLocaleString()} train`);
+
+  const modelsHtml = `<div class="rail-chips">${(p.models || []).map(m => `<span class="chip">${esc(m)}</span>`).join("")}</div>`;
+  const thrMain = p.threshold_method
+    ? p.threshold_method.charAt(0).toUpperCase() + p.threshold_method.slice(1) + (p.threshold_target != null ? ` (${p.threshold_target})` : "")
+    : "Default";
+
+  const sc = p.success_criteria || {};
+  const scTxt = [isNum(sc.min_auroc) ? `AUROC >= ${sc.min_auroc}` : "",
+    Array.isArray(sc.calibration_slope) ? `cal. slope ${sc.calibration_slope[0]}–${sc.calibration_slope[1]}` : ""].filter(Boolean).join(" · ");
+  const extraMissing = Object.entries(missMap).filter(([c]) => !(p.predictors || []).some(pr => pr.column === c));
+
+  const railSpecs = `
+    <div class="rail-list">
+      <div class="rail-item">
+        <div class="rail-k">Outcome</div>
+        <div class="rail-v">${esc(p.outcome)}</div>
+        ${outcomeSub ? `<div class="rail-sub">${esc(outcomeSub)}</div>` : ""}
+      </div>
+      <div class="rail-item"${sizeTip ? ` title="${esc(sizeTip)}"` : ""}>
+        <div class="rail-k">Sample size</div>
+        <div class="rail-v">${esc(sizeVal)}</div>
+        ${sizeSub ? `<div class="rail-sub${sizeSubCls}">${esc(sizeSub)}</div>` : ""}
+      </div>
+      <div class="rail-item">
+        <div class="rail-k">Split</div>
+        <div class="rail-v">${esc(splitMain)}</div>
+        ${splitSubParts.length ? `<div class="rail-sub">${esc(splitSubParts.join(" · "))}</div>` : ""}
+      </div>
+      <div class="rail-item">
+        <div class="rail-k">Models</div>
+        ${modelsHtml}
+      </div>
+      <div class="rail-item">
+        <div class="rail-k">Threshold</div>
+        <div class="rail-v">${esc(thrMain)}</div>
+      </div>
+      ${scTxt ? `<div class="rail-item"><div class="rail-k">Target criteria</div><div class="rail-sub" style="color:var(--ink)">${esc(scTxt)}</div></div>` : ""}
+      ${extraMissing.length ? `<div class="rail-item"><div class="rail-k">Other missing data</div><div class="rail-sub">${extraMissing.map(([c, m]) => `${esc(c)}: ${esc((MISSING_LABEL[m] || m).toLowerCase())}`).join("; ")}</div></div>` : ""}
+    </div>`;
+
+  const trailCount = opts.hideAudit ? 0 : (AGENT.trail || []).length;
+  const auditLink = opts.hideAudit ? "" : `<button type="button" class="proto-link proto-audit-toggle" style="display:${trailCount ? "inline" : "none"}">Audit trail (${trailCount} step${trailCount === 1 ? "" : "s"})</button>`;
+
+  let railBottom = "";
+  if (rec.status === "awaiting_approval") {
+    const rev = AGENT.enabled
+      ? `<button class="ghost sm plan-change" type="button">Ask for changes</button>`
+      : `<div class="rail-hint">Want changes? Ask your AI app.</div>`;
+    railBottom = `<div class="rail-cta">
+      <div class="plan-problems"></div>
+      <button class="plan-approve" type="button">Approve &amp; Lock Plan</button>
+      ${rev}
+      ${auditLink ? `<div style="text-align:center">${auditLink}</div>` : ""}
+    </div>`;
+  } else if (locked) {
+    railBottom = `<div class="rail-locked">
+      <div class="rail-hash"><span>SHA-256</span><code>${esc((rec.fingerprint || "").slice(0, 16))}</code></div>
+      <div class="rail-links">
+        ${auditLink}
+        <button type="button" class="proto-link proto-methods-jump">View methods text</button>
+      </div>
+    </div>`;
+  } else {
+    railBottom = `<div class="rail-locked"><span>Replaced by a newer protocol.</span></div>`;
+  }
+
+  const rightHtml = `<div class="study-rail">${railSpecs}${railBottom}</div>`;
+  const auditDrawer = opts.hideAudit ? "" : `<div class="proto-audit" style="display:none">${_auditTrailListHtml()}</div>`;
+
+  card.innerHTML = leftHtml + rightHtml + auditDrawer;
+  card.querySelectorAll(".opt-card input[type=radio]").forEach(inp => {
+    inp.addEventListener("change", () => {
+      const grp = inp.closest(".opt-cards");
+      if (grp) grp.querySelectorAll(".opt-card").forEach(l => l.classList.toggle("selected", l.querySelector("input").checked));
+    });
+  });
   const ok = card.querySelector(".plan-approve");
   if (ok) ok.onclick = () => approvePlan(rec.id, card);
   const ch = card.querySelector(".plan-change");
   if (ch) ch.onclick = () => { const t = $("chatText"); t.value = "Change the plan: "; t.focus(); };
+  const auditBtn = card.querySelector(".proto-audit-toggle");
+  const auditBox = card.querySelector(".proto-audit");
+  if (auditBtn && auditBox) {
+    auditBtn.onclick = () => {
+      const open = auditBox.style.display !== "none";
+      auditBox.style.display = open ? "none" : "block";
+    };
+  }
+  const methBtn = card.querySelector(".proto-methods-jump");
+  if (methBtn) {
+    methBtn.onclick = () => {
+      const nav = document.querySelector('.nav a[data-tab="reports"]');
+      if (nav) nav.click();
+    };
+  }
+  if (locked && !opts.noCollapse) {
+    const det = el("details", { className: "proto-collapse" });
+    det.dataset.planWrap = rec.id;
+    if (opts.open) det.open = true;
+    const nPreds = (p.predictors || []).length;
+    const fp = (rec.fingerprint || "").slice(0, 12);
+    const metaBits = [rec.id, `${nPreds} predictor${nPreds === 1 ? "" : "s"}`];
+    if (isNum(f.n_patients)) metaBits.push(`${f.n_patients.toLocaleString()} patients`);
+    if (fp) metaBits.push(`SHA-256 ${fp}`);
+    det.appendChild(el("summary", {}, `
+      <span class="proto-col-left">
+        <span class="proto-col-chev" aria-hidden="true">&#9656;</span>
+        <span class="plan-status locked">Locked</span>
+        <span class="proto-col-title">${esc(p.title)}</span>
+        <span class="proto-col-meta">${esc(metaBits.join(" · "))}</span>
+      </span>
+      <span class="proto-col-toggle"><span class="lbl-show">Show protocol</span><span class="lbl-hide">Hide protocol</span></span>
+    `));
+    det.appendChild(card);
+    return det;
+  }
   return card;
 }
 
@@ -2762,12 +3925,16 @@ async function approvePlan(planId, card) {
     return;
   }
   AGENT.plans[planId] = r.plan;
-  card.replaceWith(renderPlanCard(r.plan));
+  const target = card.closest("[data-plan-wrap]") || card;
+  target.replaceWith(renderPlanCard(r.plan, { open: false }));
+  syncPendingPlanAlert(Object.values(AGENT.plans));
   if (AGENT.enabled && !fromMcp(r.plan)) {
+    appendBotPrompt(`Protocol ${planId} is locked. Starting training now...`, {
+      kind: "run-next", replaceKind: "run-next", animate: true,
+    });
     agentTurn({ approved_plan_id: planId });
   } else {
-    chatAppend(el("div", { className: "chat-note" },
-      esc(`Plan ${planId} is locked. The assistant that proposed it can now run it (run_plan with plan_id ${planId}).`)));
+    renderNextStepPrompt(true);
   }
 }
 
@@ -2783,29 +3950,51 @@ function updatePlanCards(plans) {
   plans.forEach(p => {
     AGENT.plans[p.id] = p;
     document.querySelectorAll(`.plan-card[data-plan="${p.id}"]`).forEach(card => {
-      if (card.dataset.status !== p.status) card.replaceWith(renderPlanCard(p));
+      if (card.dataset.status !== p.status) {
+        const target = card.closest("[data-plan-wrap]") || card;
+        target.replaceWith(renderPlanCard(p));
+      }
     });
   });
+  syncPendingPlanAlert(plans);
 }
 
-// an outside assistant (mcp server) works in another process, so while the
-// Assistant tab is open the page checks for steps it has added since
+// Watch for external MCP activity and pending plans across ALL tabs so a newly
+// proposed plan is always visible via sidebar badge + top banner + tab title.
 async function pollAssistant() {
   if (AGENT.busy || AGENT.polling || document.hidden) return;
-  if (!$("tab-assistant").classList.contains("active")) return;
+  const onAssistant = $("tab-assistant") && $("tab-assistant").classList.contains("active");
   AGENT.polling = true;
   try {
-    if ($("agentMain").style.display === "none") {
+    if (!onAssistant || $("agentMain").style.display === "none") {
       const d = await jget("/api/agent/history?since=1000000000");
-      if ((d.plans || []).length) await initAssistant();     // a first plan arrived
+      if (d && !d.error) {
+        if (d.dataset_name) AGENT.datasetName = d.dataset_name;
+        if (d.mcp_status) renderMcpStatus(d.mcp_status);
+        syncPendingPlanAlert(d.plans || []);
+        if (onAssistant && (d.plans || []).length) await initAssistant();
+      }
       return;
     }
     const d = await jget(`/api/agent/history?since=${AGENT.nEvents}`);
     if (d.error || !isNum(d.n_events)) return;
+    if (d.dataset_name) AGENT.datasetName = d.dataset_name;
+    if (d.mcp_status) renderMcpStatus(d.mcp_status);
     if (d.n_events < AGENT.nEvents) { await initAssistant(); return; }   // started over
     AGENT.nEvents = d.n_events;
+    const hadNew = (d.events || []).length > 0;
     (d.events || []).forEach(ev => agentEvent(ev));
     updatePlanCards(d.plans || []);
+    if (hadNew) {
+      const awaiting = $("chatLog").querySelector('.plan-card[data-status="awaiting_approval"]');
+      const awaitingNode = awaiting && (awaiting.closest("[data-plan-wrap]") || awaiting);
+      if (awaitingNode) {
+        $("agentSetup").open = false;
+        if ($("chatLog").firstElementChild !== awaitingNode) $("chatLog").prepend(awaitingNode);
+        awaitingNode.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      refreshAssistantTabs();
+    }
   } catch (e) {
     /* the server may be restarting; try again next time */
   } finally {

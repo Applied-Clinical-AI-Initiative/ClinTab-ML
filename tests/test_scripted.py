@@ -340,3 +340,27 @@ def test_client_failure_emits_error_and_done_without_hanging_sse(home, monkeypat
     assert resp.status_code == 200
     body = resp.get_data(as_text=True)
     assert '"event": "error"' in body and '"event": "done"' in body
+
+
+def test_scripted_followup_answers_post_run_questions_without_replanning(home):
+    sid = _session()
+    client = FakeOllama([GOOD])
+    pid = scripted.propose(sid, "Predict readmission before surgery", lambda e: None, client=client)
+    assert pid
+    plan.approve(sid, pid, {}, approver={"kind": "script"})
+    assert scripted.run(sid, pid, lambda e: None, client=client) is True
+
+    calls_before = len(agent.load_calls(sid))
+    events = []
+    out_pid = scripted.propose(
+        sid, "Was my modeling good? Check subgroups by sex and TRIPOD gaps.",
+        events.append, client=client,
+    )
+    assert out_pid == pid
+    new_tools = [c["tool"] for c in agent.load_calls(sid)[calls_before:]]
+    assert "propose_plan" not in new_tools
+    assert "check_subgroups" in new_tools
+    assert "audit_study_quality" in new_tools
+    assert "get_tripod_report" in new_tools
+    assert any(e["event"] == "assistant" for e in events)
+    assert events[-1]["event"] == "done"

@@ -152,6 +152,7 @@ def upload():
     meta["sha256"] = _sha256_file(raw_path)
     store.save_meta(sid, meta)
     session["sid"] = sid
+    store.set_active_session(sid)
     analysis_log.log_action(sid, "upload",
                             inputs={"filename": f.filename, "sha256": meta["sha256"]},
                             outputs={"n_rows": meta["n_rows"], "n_cols": meta["n_cols"],
@@ -260,6 +261,8 @@ def session_info():
     sid = current_sid()
     if not store.session_exists(sid):
         return jsonify({"active": False})
+    if store.active_session() != sid:
+        store.set_active_session(sid)
     return jsonify({"active": True, "meta": store.load_meta(sid)})
 
 
@@ -276,6 +279,7 @@ def activate_session(sid):
     if not store.session_exists(sid):
         return jsonify({"error": "Dataset not found."}), 404
     session["sid"] = sid
+    store.set_active_session(sid)
     return jsonify({"ok": True, "meta": store.load_meta(sid)})
 
 
@@ -286,6 +290,8 @@ def delete_session_route(sid):
     store.delete_session(sid)
     if current_sid() == sid:
         session.pop("sid", None)
+    if store.active_session() in (None, sid):
+        store.set_active_session(None)
     return jsonify({"ok": True})
 
 
@@ -293,6 +299,7 @@ def delete_session_route(sid):
 def clear_all_sessions():
     store.delete_all_sessions()
     session.pop("sid", None)
+    store.set_active_session(None)
     return jsonify({"ok": True})
 
 

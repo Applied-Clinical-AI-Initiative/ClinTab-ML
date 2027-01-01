@@ -110,7 +110,7 @@ The **Model** menu at the top of the Assistant tab switches the assistant to ano
 
 The conversation carries on with the new model. Each tool call and plan records which model made it, and in which mode, so the analysis log shows who proposed what. The pick is saved in `runtime/agent_model.json` and used again at the next start. You can't switch while the assistant is working.
 
-In scripted mode, each message you send starts the steps again from the data overview, so use it to get a plan and run it. Questions about the results need a model in tool mode.
+In scripted mode, before a plan runs, each message starts the steps from the data overview. Once a locked plan has run, follow-up questions about study quality, TRIPOD+AI gaps, or subgroups answer from local read-only checks instead of starting a new plan.
 
 On Sonnet and Opus, if Claude declines a request, the API retries it on its recommended fallback model (`fallbacks: "default"`). Haiku has no fallback, so a declined request shows an error on the page.
 
@@ -124,9 +124,9 @@ Pick a local model in the Model menu, or set `CLINTAB_AGENT_MODEL=ollama:<model>
 | `CLINTAB_LOCAL_CTX` | `16384` | Context window in tokens; more needs more graphics memory |
 | `CLINTAB_LOCAL_THINK` | `on` | Ask the model to think before answering, if it can |
 
-## The MCP server
+## The MCP server (use your Claude, Gemini, or ChatGPT/Cursor subscription)
 
-`clintab_mcp.py` offers the same tools to an outside assistant over MCP (stdio):
+`clintab_mcp.py` offers the same summary-only tools over standard **MCP (stdio)** — so you can use **Claude Desktop**, **Gemini CLI / Antigravity**, **Cursor**, **VS Code**, or **Claude Code** on your existing subscription with no Anthropic API key:
 
 - `list_datasets`
 - `get_data_overview`
@@ -137,16 +137,25 @@ Pick a local model in the Model menu, or set `CLINTAB_AGENT_MODEL=ollama:<model>
 - `check_stability`
 - `evaluate_on_test`
 - `get_methods_text`
+- `get_tripod_report`
+- `audit_study_quality`
+- `check_subgroups`
 
-To add it to Claude Code, run this from the ClinTab-ML folder:
+### Setup (one-click Connect on the Assistant tab)
 
-```bash
-claude mcp add clintab -- "<path to ClinTab-ML>/.venv/Scripts/python" clintab_mcp.py
-```
+1. Launch ClinTAB-ML (`./run.sh`, which installs `mcp>=2.3` automatically on Python 3.11+, or the Desktop App, which bundles `mcp`). If starting manually with `python app.py`, install it once with `pip install -r requirements-agent.txt`.
+2. Open the **Assistant** tab and choose **Connect your AI app**. ClinTAB-ML detects installed apps (**Claude Desktop**, **Antigravity**, **Claude Code**, **Codex**, **Gemini CLI**, **Cursor**) and puts the rest under **+ Other AI apps**.
+3. Click **Connect** next to your app. ClinTAB-ML saves a `.bak` backup of any existing config file (JSON or Codex's `config.toml`) and merges only the `"clintab"` entry (or click **Disconnect** to remove it cleanly). Raw JSON/TOML snippets and paths stay tucked under **Advanced / manual setup**.
+4. Restart your AI app. Once connected, live activity appears on the **Assistant connection** bar, and the page adapts to an MCP workflow with copyable starter and follow-up prompts.
 
-Use `.venv/bin/python` on macOS and Linux. For other clients, the command is the same: the virtual environment's Python running `clintab_mcp.py` from this folder.
+*(You can also run `python clintab_desktop.py --mcp` — or `ClinTAB-ML --mcp` in a packaged build — as the stdio MCP entrypoint.)*
 
-The web app has to be running from the same folder, because plans proposed over MCP show up on the Assistant tab and you approve them there. This works even when the in-app assistant is off. After you approve, the outside assistant calls `get_plan` to see that the plan is locked, then `run_plan`.
+### Keeping patient data private with MCP
+
+- **Best choice for sensitive cohorts: Claude Desktop**, which has no local filesystem or terminal tools by default and can only call ClinTAB-ML's summary-only MCP tools.
+- **If using an editor/CLI client (Gemini CLI, Antigravity, Cursor, VS Code, Claude Code):** open it in an empty folder separate from your raw CSVs and `CLINTAB_HOME` data folder so the AI only reads ClinTAB-ML's summary tools.
+
+The web app must be running against the same `CLINTAB_HOME` folder: plans proposed over MCP appear automatically on the Assistant tab (using the live URL stored in `runtime/app_url.txt`, whether port `5000`, `8765`, or a custom `PORT`), where you review and click **Approve and lock**. This works even when the in-app assistant is off. After you approve, the external AI calls `get_plan` to confirm the lock, then `run_plan`.
 
 ## Where the code lives
 

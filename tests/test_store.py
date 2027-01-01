@@ -69,3 +69,40 @@ def test_replace_file_waits_out_a_brief_lock(tmp_path, monkeypatch):
     src.write_text("again")
     with pytest.raises(PermissionError):
         store.replace_file(str(src), str(dst), tries=3)
+
+
+def test_app_url_precedence(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(store, "RUNTIME", str(tmp_path))
+    monkeypatch.delenv("CLINTAB_APP_URL", raising=False)
+    # default when nothing recorded
+    assert store.app_url() == "http://127.0.0.1:5000"
+    # desktop_instance.json fallback
+    (tmp_path / "desktop_instance.json").write_text(json.dumps({"url": "http://127.0.0.1:8765/"}))
+    assert store.app_url() == "http://127.0.0.1:8765"
+    # explicit app_url.txt takes priority over desktop_instance.json
+    store.set_app_url("http://127.0.0.1:5001/")
+    assert store.app_url() == "http://127.0.0.1:5001"
+    # CLINTAB_APP_URL env overrides everything
+    monkeypatch.setenv("CLINTAB_APP_URL", "http://127.0.0.1:9000/")
+    assert store.app_url() == "http://127.0.0.1:9000"
+
+
+def test_mcp_status_tracks_live_and_dead_processes(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(store, "RUNTIME", str(tmp_path))
+    assert store.load_mcp_status() == {"connected": False}
+
+    store.record_mcp_activity("started", pid=os.getpid())
+    st = store.load_mcp_status()
+    assert st["connected"] is True and st["alive"] is True
+    assert st["event"] == "started" and st["tool"] is None
+
+    store.record_mcp_activity("tool_call", tool="get_data_overview", pid=os.getpid())
+    st2 = store.load_mcp_status()
+    assert st2["connected"] is True and st2["tool"] == "get_data_overview"
+
+    # dead process pid immediately reports disconnected
+    monkeypatch.setattr(store, "_pid_alive", lambda pid: False)
+    st3 = store.load_mcp_status()
+    assert st3["connected"] is False and st3["alive"] is False

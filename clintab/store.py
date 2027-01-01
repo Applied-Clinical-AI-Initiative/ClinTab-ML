@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 
@@ -49,6 +50,174 @@ def replace_file(src, dst, tries=10):
 def ensure_dirs():
     for d in (RUNTIME, SESSIONS, EXPORTS, MODELS):
         os.makedirs(d, exist_ok=True)
+
+
+APP_URL_FILE = "app_url.txt"
+DEFAULT_APP_URL = "http://127.0.0.1:5000"
+
+
+def set_app_url(url):
+    """Record the running web app URL inside runtime/ so the MCP server can
+    direct external AI clients to the active Assistant tab (port 5000, 8765,
+    or custom PORT)."""
+    url = str(url or "").strip().rstrip("/")
+    if not url:
+        return
+    os.makedirs(RUNTIME, exist_ok=True)
+    dst = os.path.join(RUNTIME, APP_URL_FILE)
+    fd, tmp = tempfile.mkstemp(dir=RUNTIME, prefix=".app_url_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(url + "\n")
+        replace_file(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def app_url(default=DEFAULT_APP_URL):
+    """Best known URL for the running ClinTAB-ML web app."""
+    env = os.environ.get("CLINTAB_APP_URL", "").strip().rstrip("/")
+    if env:
+        return env
+    try:
+        with open(os.path.join(RUNTIME, APP_URL_FILE), encoding="utf-8") as fh:
+            saved = fh.read().strip().rstrip("/")
+        if saved:
+            return saved
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(RUNTIME, "desktop_instance.json"), encoding="utf-8") as fh:
+            saved = str(json.load(fh).get("url") or "").strip().rstrip("/")
+        if saved:
+            return saved
+    except (OSError, ValueError, AttributeError):
+        pass
+    return str(default).rstrip("/")
+
+
+MCP_STATUS_FILE = "mcp_status.json"
+
+
+def _pid_alive(pid):
+    """Best-effort check whether a local process id is still running."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def record_mcp_activity(event, tool=None, pid=None):
+    """Write a tiny heartbeat into runtime/mcp_status.json on MCP startup and
+    each tool call so the web app can show a live Connected via MCP pill.
+    Never raises."""
+    try:
+        os.makedirs(RUNTIME, exist_ok=True)
+        dst = os.path.join(RUNTIME, MCP_STATUS_FILE)
+        payload = {"event": str(event), "tool": tool, "pid": int(pid or os.getpid()),
+                   "time": time.time()}
+        fd, tmp = tempfile.mkstemp(dir=RUNTIME, prefix=".mcp_status_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            replace_file(tmp, dst)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def load_mcp_status(stale_seconds=600):
+    """Read runtime/mcp_status.json and report whether an external MCP server
+    process is actively connected."""
+    try:
+        with open(os.path.join(RUNTIME, MCP_STATUS_FILE), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {"connected": False}
+    if not isinstance(data, dict) or not isinstance(data.get("time"), (int, float)):
+        return {"connected": False}
+    ts = float(data["time"])
+    age = max(0.0, time.time() - ts)
+    pid = data.get("pid")
+    alive = _pid_alive(pid) if pid else False
+    connected = alive if pid else (age <= stale_seconds)
+    return {
+        "connected": bool(connected),
+        "alive": bool(alive),
+        "last_seen": ts,
+        "age_seconds": round(age, 1),
+        "event": data.get("event"),
+        "tool": data.get("tool"),
+        "pid": pid,
+    }
+
+
+ACTIVE_SESSION_FILE = "active_session.txt"
+
+
+def set_active_session(session_id):
+    """Record the dataset currently selected in the web app so external MCP
+    clients (which don't share browser cookies) pick the exact dataset the
+    user is looking at."""
+    dst = os.path.join(RUNTIME, ACTIVE_SESSION_FILE)
+    if not session_id:
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        return
+    if not valid_session_id(session_id):
+        return
+    os.makedirs(RUNTIME, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=RUNTIME, prefix=".active_sid_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(session_id + "\n")
+        replace_file(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def active_session():
+    """Return the session_id currently active in the web app (if it still exists)."""
+    try:
+        with open(os.path.join(RUNTIME, ACTIVE_SESSION_FILE), encoding="utf-8") as fh:
+            sid = fh.read().strip()
+    except OSError:
+        return None
+    return sid if session_exists(sid) else None
 
 
 _SID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")

@@ -6,6 +6,8 @@ clintab/plan.py; this file only does HTTP.
   GET  /api/agent/status    whether the assistant can run here, and why not
   GET  /api/agent/models    the models the picker offers (Claude, and Ollama's local ones)
   POST /api/agent/model     {model}; switch the assistant to that model
+  GET  /api/agent/mcp-config   ready-to-copy & one-click MCP setup for Claude Desktop, Antigravity, Gemini CLI, Cursor/VS Code
+  POST /api/agent/mcp-install  {client, action}; safely merge/remove 'clintab' in a local AI app's MCP config (loopback only)
   GET  /api/agent/history   the saved conversation and the dataset's plans (?since=N for new events)
   GET  /api/agent/calls     every tool call made on this dataset, with arguments and results
   GET  /api/agent/plan-results   the latest run plan's results, for the training and testing tabs
@@ -36,18 +38,63 @@ def _sid():
     return sid if store.session_exists(sid) else None
 
 
+def _dataset_name(sid):
+    if not sid:
+        return None
+    meta = store.load_meta(sid) or {}
+    return meta.get("filename")
+
+
 def _sse(obj):
     return f"data: {json.dumps(workflow.sanitize(obj), default=str)}\n\n"
 
 
 @agent_bp.route("/api/agent/status")
 def agent_status():
-    return jsonify({**agent.status(), "has_data": _sid() is not None})
+    sid = _sid()
+    return jsonify({**agent.status(), "has_data": sid is not None,
+                    "dataset_name": _dataset_name(sid),
+                    "mcp_status": store.load_mcp_status()})
 
 
 @agent_bp.route("/api/agent/models")
 def agent_models():
     return jsonify(agent.choices())
+
+
+@agent_bp.route("/api/agent/mcp-config")
+def agent_mcp_config():
+    """Ready-to-paste MCP configs for external AI apps using the live URL and
+    data folder."""
+    url = request.host_url.rstrip("/") if request.host_url else None
+    if url:
+        try:
+            store.set_app_url(url)
+        except OSError:
+            pass
+    return jsonify(agent.mcp_config(app_url=url))
+
+
+@agent_bp.route("/api/agent/mcp-install", methods=["POST"])
+def agent_mcp_install():
+    """Safely connect or disconnect a supported local AI app (loopback only)."""
+    if request.remote_addr not in (None, "127.0.0.1", "::1", "localhost"):
+        return jsonify({"error": "One-click MCP setup is only available from this computer."}), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Expected a JSON object with client and action."}), 400
+    url = request.host_url.rstrip("/") if request.host_url else None
+    if url:
+        try:
+            store.set_app_url(url)
+        except OSError:
+            pass
+    try:
+        res = agent.install_mcp(body.get("client"), action=body.get("action") or "connect",
+                                app_url=url)
+    except tools_mod.ToolError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(res)
 
 
 @agent_bp.route("/api/agent/model", methods=["POST"])
@@ -64,8 +111,10 @@ def agent_model():
 @agent_bp.route("/api/agent/history")
 def agent_history():
     sid = _sid()
+    mcp_st = store.load_mcp_status()
     if not sid:
-        return jsonify({"events": [], "n_events": 0, "plans": [], "busy": False})
+        return jsonify({"events": [], "n_events": 0, "plans": [], "busy": False,
+                        "dataset_name": None, "mcp_status": mcp_st})
     # ?since=N: only the events after the first N, so the page can poll for
     # what an outside assistant (MCP server) adds without refetching plots
     try:
@@ -75,7 +124,8 @@ def agent_history():
     events = agent.load_display(sid)
     return jsonify({"events": events[since:], "n_events": len(events),
                     "plans": plan_mod.list_plans(sid), "busy": agent.busy(sid),
-                    "cleared_at": agent.cleared_at(sid)})
+                    "cleared_at": agent.cleared_at(sid),
+                    "dataset_name": _dataset_name(sid), "mcp_status": mcp_st})
 
 
 @agent_bp.route("/api/agent/calls")

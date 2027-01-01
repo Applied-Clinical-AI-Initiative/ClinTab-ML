@@ -1,3 +1,4 @@
 -r ../requirements.txt
+mcp>=2.3
 pyinstaller>=6.10
 pillow>=10.0
